@@ -61,7 +61,7 @@ try:  # term (v0.4) is POSIX-only; everything else keeps working without these
 except ImportError:
     fcntl = struct = termios = tty = None
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ENVKEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DEFAULT_MAX_BYTES = 16384      # per-stream bytes returned per read
@@ -357,6 +357,73 @@ def _path_order(host):
     return order
 
 
+# ---------------------------------------------------------------- mux health (v0.4.2)
+
+def _outer_mux_socket(argv):
+    """ControlPath of the ssh this process is about to spawn (the outer leg).
+    Returns the literal argv value: either an absolute named socket (hosts.json
+    relay paths that pin one) or a `%C`-templated default (_ssh_opts) whose
+    real hashed filename only real ssh knows. Relative ControlPaths belong to
+    the inner hop ssh and live on the hop host — nothing to clean locally."""
+    cp = None
+    for i, a in enumerate(argv):
+        if a == "-o" and i + 1 < len(argv) and argv[i + 1].startswith("ControlPath="):
+            p = argv[i + 1].split("=", 1)[1]
+            if p.startswith("/"):
+                cp = p
+    return cp
+
+
+def _mux_reset(sock_path):
+    """Kill one ControlMaster mux. A WEDGED mux multiplexes every call through
+    it into an indefinite hang while raw non-mux ssh to the same target still
+    works — and the wedge never heals on its own because the master process
+    survives as long as the socket (fleet incident 2026-11-13: days-old
+    `ssh: <cm> [mux]` processes blackholed a target for every bashd caller).
+    ssh -O exit with a hard timeout, then socket + process cleanup."""
+    try:
+        subprocess.run(["ssh", "-O", "exit", "-o", "ControlPath=" + sock_path, "muxexit"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except Exception:
+        pass
+    try:
+        os.unlink(sock_path)
+    except OSError:
+        pass
+    if shutil.which("pkill"):
+        try:
+            # anchor on the mux process-title suffix: a bare -f on the socket
+            # path would also match IN-FLIGHT ssh commands whose argv merely
+            # carries the same ControlPath string
+            subprocess.run(["pkill", "-f", re.escape(sock_path) + r" \[mux\]"],
+                           capture_output=True, timeout=5)
+        except Exception:
+            pass
+
+
+def _mux_sweep():
+    """Kill every ControlMaster mux process (title `ssh: <cm> [mux]`) and drop
+    the BASHD_HOME `cm-*` sockets. Broad fallback for `%C`-templated
+    ControlPaths whose hashed filenames we cannot map back to a target. The
+    `\\[mux\\]` anchor keeps in-flight ssh commands (whose argv merely carries
+    the same ControlPath string) alive. Broad by design: the user's own
+    non-bashd masters would match too — acceptable, masters are pure caches.
+    Collateral is bounded: the next call to each target re-opens its own path
+    fresh — no session state is lost (substrate lives target-side in tmux +
+    files)."""
+    if shutil.which("pkill"):
+        try:
+            subprocess.run(["pkill", "-f", r"\[mux\]"], capture_output=True, timeout=5)
+        except Exception:
+            pass
+    for f in os.listdir(HOME_DIR):
+        if f.startswith("cm-"):
+            try:
+                os.unlink(os.path.join(HOME_DIR, f))
+            except OSError:
+                pass
+
+
 def exec_script(host, script, timeout_s):
     """Run a POSIX sh script on the target. Returns (rc, stdout, stderr).
     Paths are tried sticky-first then cheapest-first; a mid-execution transport
@@ -382,7 +449,17 @@ def exec_script(host, script, timeout_s):
                                stderr=subprocess.PIPE,
                                timeout=max(timeout_s, host.connect["timeout_s"] * 2 + 5))
         except subprocess.TimeoutExpired:
-            attempts.append("path%d:timeout" % idx)
+            mux = _outer_mux_socket(argv)
+            if mux and "%C" not in mux and os.path.exists(mux):
+                # named socket we own: reset exactly this master
+                _mux_reset(mux)
+                attempts.append("path%d:timeout(mux-reset)" % idx)
+            elif mux:
+                # %C-templated: real socket name unknown to us, sweep the cache
+                _mux_sweep()
+                attempts.append("path%d:timeout(mux-sweep)" % idx)
+            else:
+                attempts.append("path%d:timeout" % idx)
             last_err = "path %d timed out" % idx
             continue
         out = p.stdout.decode("utf-8", "replace")
@@ -748,6 +825,13 @@ def job_start(host, jid, cmd, cwd=None, env=None, ulimit_mb=None, session="main"
     if state == "submit-busy":
         raise BashdError("submit lock busy on %s (session %s held >50s by another submit; "
                          "retry)" % (host.name, session))
+    if state == "unknown":
+        # v0.4.2: rc=0 with no BASHD_RESULT means the script's output was lost
+        # mid-transport — submitting blind used to produce a zombie "running"
+        # record whose job dir never existed (fleet incident 2026-11-13)
+        raise BashdError("job start on %s (session %s): no BASHD_RESULT from the "
+                         "ensure/submit script — output lost mid-transport, "
+                         "refusing to submit blind" % (host.name, session))
     return state
 
 
@@ -1495,10 +1579,22 @@ def do_run(host, cmd, timeout_s=120, max_bytes=DEFAULT_MAX_BYTES, cwd=None, env=
     poll = POLL_LOCAL if host.local else POLL_REMOTE
     acc_o = acc_e = ""
     link_drops = 0
+    notfound = 0
     while True:
         time.sleep(poll)
         try:
             r = job_read(host, jid, res["cursor_out"], res["cursor_err"], READ_CHUNK)
+        except NotFound as e:
+            # the job dir is gone target-side: the submit never landed or the
+            # substrate was wiped — waiting out the timeout cannot bring it back
+            notfound += 1
+            if notfound >= 3:
+                res["ok"] = False
+                res["status"] = "vanished"
+                res["dropped_link"] = str(e)
+                break
+            time.sleep(1.0)
+            continue
         except (Unreachable, BashdError) as e:
             link_drops += 1
             if time.time() - t0 >= timeout_s:
@@ -1563,6 +1659,10 @@ def do_wait(host, kind, key, timeout_s=120, until="exit", pattern=None, idle_s=2
         else:
             cur_o = max(0, first["size"] - KEEP_WINDOW)
         entry_unreachable = None
+    except NotFound:
+        # a nonexistent job cannot appear later: fail fast, even under
+        # until_reachable (that flag is for transports, not for lost records)
+        raise
     except (Unreachable, BashdError) as e:
         if not until_reachable:
             raise
@@ -1576,6 +1676,7 @@ def do_wait(host, kind, key, timeout_s=120, until="exit", pattern=None, idle_s=2
     poll = POLL_LOCAL if host.local else POLL_REMOTE
     backoff = 1.0
     link_drops = 0
+    notfound = 0
     status = "running"
     while True:
         if entry_unreachable is not None:
@@ -1585,6 +1686,8 @@ def do_wait(host, kind, key, timeout_s=120, until="exit", pattern=None, idle_s=2
                 cur_e = max(0, first.get("err_size", 0) - KEEP_WINDOW)
                 sizes = (first["out_size"], first.get("err_size", 0))
                 entry_unreachable = None
+            except NotFound:
+                raise
             except (Unreachable, BashdError):
                 if time.time() >= deadline:
                     raise Unreachable("still unreachable after %ss: %s" % (timeout_s, entry_unreachable))
@@ -1605,6 +1708,17 @@ def do_wait(host, kind, key, timeout_s=120, until="exit", pattern=None, idle_s=2
                 cur_o = r["cursor"]
                 alive = r["alive"]
             backoff = 1.0
+        except NotFound as e:
+            # job dir gone target-side: waiting cannot bring it back (v0.4.2)
+            notfound += 1
+            if notfound >= 3:
+                res = {"ok": False, "status": "vanished", "link_error": str(e),
+                       "waited_s": round(time.time() - t0, 2)}
+                if link_drops:
+                    res["link_drops"] = link_drops
+                return _wait_result(res, acc, max_bytes, match)
+            time.sleep(1.0)
+            continue
         except (Unreachable, BashdError) as e:
             link_drops += 1
             if time.time() >= deadline:
@@ -3426,6 +3540,111 @@ def selftest():
             with open(os.path.join(HOME_DIR, "hosts.json"), "w") as f:
                 json.dump({"hosts": {"local": {}}}, f)
     check("cost-aware repath (sync + background) + attempt trail", t_repath)
+
+    def t_mux_heal():
+        # v0.4.2: a wedged ControlMaster mux (call hangs forever while raw ssh
+        # works) must be detected on timeout, swept, and visible in the trail
+        bindir = os.path.join(tmp, "shim-mux")
+        os.makedirs(bindir, exist_ok=True)
+        shim = os.path.join(bindir, "ssh")
+        with open(shim, "w") as f:
+            f.write('#!/bin/sh\n'
+                    'case " $* " in\n'
+                    '  *"ControlMaster=auto"*) sleep 30 ;;   # simulate wedged mux reuse\n'
+                    '  *) exec /bin/sh -s ;;\n'
+                    'esac\n')
+        os.chmod(shim, 0o755)
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = bindir + os.pathsep + (old_path or "")
+        try:
+            h = Host("muxtest", {"ssh": "muxhost", "paths": ["direct"],
+                                 "connect": {"timeout_s": 2}})
+            t0 = time.time()
+            try:
+                exec_script(h, "echo x", 10)
+                raise AssertionError("expected timeout error")
+            except BashdError as e:
+                assert "mux-sweep" in str(e), e
+            assert time.time() - t0 < 25, "mux timeout did not fail fast"
+            assert not [f for f in os.listdir(HOME_DIR) if f.startswith("cm-")], \
+                "cm-* sockets survived the sweep"
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+    check("wedged-mux self-heal on timeout (sweep + trail marker)", t_mux_heal)
+
+    def t_ensure_unknown():
+        # v0.4.2: rc=0 with no BASHD_RESULT (output lost mid-transport) must
+        # raise, not submit blind into a session whose state was never verified
+        bindir = os.path.join(tmp, "shim-silent")
+        os.makedirs(bindir, exist_ok=True)
+        shim = os.path.join(bindir, "ssh")
+        with open(shim, "w") as f:
+            f.write('#!/bin/sh\nexit 0\n')   # swallows stdin, prints nothing
+        os.chmod(shim, 0o755)
+        old_path = os.environ.get("PATH")
+        os.environ["PATH"] = bindir + os.pathsep + (old_path or "")
+        try:
+            h = Host("silent", {"ssh": "x", "paths": ["direct"]})
+            try:
+                do_run(h, "echo x", timeout_s=15, jid=stid())
+                raise AssertionError("expected BashdError for unknown ensure state")
+            except BashdError as e:
+                assert "BASHD_RESULT" in str(e), e
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+    check("ensure-state unknown guard (no blind submit)", t_ensure_unknown)
+
+    def t_notfound_failfast():
+        # v0.4.2: a vanished job record must fail fast both at wait-entry
+        # (NotFound raised, no until_reachable swallowing) and mid-wait
+        # (status "vanished" after 3 strikes, not a drained timeout)
+        jid = stid()
+        job_start(H, jid, "sleep 30")
+        jdir = os.path.join(os.path.expanduser("~/.bashd"), "jobs", jid)  # real substrate
+        assert os.path.isdir(jdir), jdir
+        jids = [jid]
+        try:
+            shutil.rmtree(jdir)
+            t0 = time.time()
+            try:
+                do_wait(H, "job", jid, timeout_s=25)
+                raise AssertionError("expected NotFound on vanished record")
+            except NotFound:
+                pass
+            assert time.time() - t0 < 8, "entry fail-fast too slow"
+
+            jid2 = stid()
+            jids.append(jid2)
+            job_start(H, jid2, "sleep 30")
+            jdir2 = os.path.join(os.path.expanduser("~/.bashd"), "jobs", jid2)
+            holder = {}
+
+            def bg():
+                holder["r"] = do_wait(H, "job", jid2, timeout_s=25)
+
+            th = threading.Thread(target=bg, daemon=True)
+            t0 = time.time()
+            th.start()
+            time.sleep(1.5)          # let the entry read land, loop starts
+            shutil.rmtree(jdir2)     # vanish mid-wait
+            th.join(25)
+            dt = time.time() - t0
+            r = holder.get("r") or {}
+            assert r.get("status") == "vanished" and r.get("ok") is False, r
+            assert dt < 15, "vanished wait drained the timeout: %.1fs" % dt
+        finally:
+            for j in jids:
+                try:
+                    job_signal(H, j, "INT")
+                except Exception:
+                    pass
+    check("vanished job record fails fast (entry + mid-wait)", t_notfound_failfast)
 
     def t_wire():
         # v0.4 wire transport e2e: HELO caps, push, cursor math, RTT, gzip
