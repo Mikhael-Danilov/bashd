@@ -130,14 +130,22 @@ bashd read web:tty:ops --screen                # live pane
 bashd sessions                                 # fleet overview, parallel, fail-fast
                                                #   (running jobs in full incl cmd+age;
                                                #    finished summarized: count+bytes+5 recent)
-bashd prune web                                # remove finished job records + dead tty logs
+bashd prune web --keep-last 200                # routine: keep the 200 most recent finished records
+bashd prune web --older-than 604800            #   or: only records older than 7 days
+bashd prune web --keep-last 200 --dry-run      # report what would go, remove nothing
+bashd prune web                                # no window = EVERY finished record goes
 bashd prune web --stale 3600                   # also reap codeless jobs quiet 1h (wedged, session alive)
+bashd sessions web --gc 7                      # list sessions idle >7 days (shell at prompt, no job)
+bashd sessions web --gc 7 --match 'qcheck*'    #   ... restricted to matching names
+bashd sessions web --gc 7 --apply              # kill them (logs stay until the next prune)
 bashd paths web                                # route table: costs, sticky path, probe backoff
 bashd paths web --repath                       # probe cheaper paths now, re-latch the first that works
 bashd term web                                 # HUMAN terminal on session 'main' (v0.4)
 bashd term web --session ops --mode turn       # line-editor input (bad links); ~l switches back
 bashd hosts                                    # show registry
-bashd selftest                                 # 26 end-to-end checks
+bashd selftest                                 # 34 end-to-end checks
+BASHD_TRACE=1 bashd run web 'true'             # per-ssh-exec timing on stderr (which stage is slow)
+
 ```
 
 **Persistent-environment semantics (v0.2):** `--cwd` and `--env` are applied in the session
@@ -221,8 +229,12 @@ executing when they should only have been typed).
 - Targets need a POSIX shell, tmux (all modes), `flock` (util-linux — everywhere on
   Linux) and `base64`/`wc`/`tail`.
 - Key-based ssh auth (BatchMode); password prompts are never attempted.
-- Session-lifetime output cap (`ulimit -f`, default 512 MB, applied at session creation) so
-  runaway commands can't fill the target's disk while unwatched.
+- Session-lifetime output cap (`ulimit -S -f`, default 512 MB, applied at session creation) so
+  runaway commands can't fill the target's disk while unwatched. v0.4.3: the cap is **soft** —
+  it bound every file a session process wrote, not just captured output, and as a hard limit
+  `ulimit -f unlimited` could not raise it (a >512 MB model-cache write died with SIGXFSZ
+  twice). Raise it inside a session when a job legitimately writes big files; sessions created
+  before v0.4.3 keep the hard limit until re-created.
 - One command at a time per session (extras queue in the shell — order preserved). Submits
   to one session serialize on a target-side lock, so several clients may safely submit
   concurrently; each job then holds its own lock while executing.
@@ -241,6 +253,15 @@ executing when they should only have been typed).
 - `HOME` on targets must be slash-free (standard on Linux) — pipe-pane log paths rely on it.
 
 ## Status
+
+v0.4.3 — selftest 34/34. Field review of a month of use (2026-12-21): every submit forked
+`cat`+`dirname` once per job record, so a host with ~2000 records paid 11–14 s per call
+(and the fleet overview minutes) — the submit path, the overview and prune now fork only per
+*running* record (`true` on that host: 11 s → ~1.5 s). The whole-fleet `sessions` probe is
+bounded (25 s per host across all paths; it used to stack per-path timeouts and hit the MCP
+call ceiling). `prune --keep-last/--older-than/--dry-run` make pruning routine instead of
+all-or-nothing, `sessions --gc DAYS [--match GLOB] [--apply]` reaps idle one-off sessions,
+the session file-size cap is soft, and `BASHD_TRACE=1` prints per-exec timing.
 
 v0.4.0 — selftest 26/26; the wire transport and `term` verified end-to-end locally, over
 a nested-hop path, and over a real ~200 ms two-hop relay link (push latency, forced

@@ -61,7 +61,7 @@ try:  # term (v0.4) is POSIX-only; everything else keeps working without these
 except ImportError:
     fcntl = struct = termios = tty = None
 
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ENVKEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DEFAULT_MAX_BYTES = 16384      # per-stream bytes returned per read
@@ -70,7 +70,7 @@ KEEP_WINDOW = 65536            # wait(): start reading this far back from EOF
 ACC_CAP = 262144               # wait()/run() accumulation cap before dropping head
 POLL_LOCAL = 0.2
 POLL_REMOTE = 0.5
-DEFAULT_ULIMIT_MB = 512        # per-stream file size cap for batch jobs (0 = off)
+DEFAULT_ULIMIT_MB = 512        # soft file size cap (blocks) for sessions (0 = off)
 PROBE_MIN_BACKOFF = 30.0      # s between auto repath probes (doubles on failure)
 PROBE_MAX_BACKOFF = 900.0     # cap for the probe backoff growth
 ORPHAN_GRACE_S = 900          # a codeless job younger than this is never orphan-finalized
@@ -424,13 +424,24 @@ def _mux_sweep():
                 pass
 
 
-def exec_script(host, script, timeout_s):
+def _trace(msg):
+    """Per-stage timing to stderr when BASHD_TRACE=1 (which ssh exec, which
+    path, how long) — the first cut at 'why is this host slow'."""
+    if os.environ.get("BASHD_TRACE"):
+        eprint("[trace %.3f] %s" % (time.time() % 1000, msg))
+
+
+def exec_script(host, script, timeout_s, deadline=None, mux_heal=True):
     """Run a POSIX sh script on the target. Returns (rc, stdout, stderr).
     Paths are tried sticky-first then cheapest-first; a mid-execution transport
     death retries the whole script on the next path (safe: every script run
     here is idempotent by substrate design — user commands live target-side in
     tmux + files, never inside the ssh call). Failures carry the per-path
-    attempt trail. Raises Unreachable if no path connects. 'local' runs locally."""
+    attempt trail. Raises Unreachable if no path connects. 'local' runs locally.
+    deadline (absolute time.time()) caps the WHOLE call across all paths: a
+    path gets at most the time left, and no further path is started once it
+    has passed. mux_heal=False leaves ControlMasters alone on timeout (the
+    fleet probe's short budget must not kill a slow-but-healthy link's master)."""
     if host.local:
         try:
             p = subprocess.run(["/bin/sh", "-s"], input=script.encode(),
@@ -443,12 +454,26 @@ def exec_script(host, script, timeout_s):
     order = _path_order(host)
     last_err, last_unreach, attempts = None, None, []
     for idx in order:
+        t = max(timeout_s, host.connect["timeout_s"] * 2 + 5)
+        if deadline is not None:
+            left = deadline - time.time()
+            if left < 1.0:
+                if last_err is None:
+                    last_err = "deadline exceeded before path %d" % idx
+                attempts.append("path%d:skipped(deadline)" % idx)
+                break
+            t = min(t, left)
         argv = _ssh_argv_for_path(host, host.paths[idx]) + ["sh", "-s"]
+        _t0 = time.time()
         try:
             p = subprocess.run(argv, input=script.encode(), stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE,
-                               timeout=max(timeout_s, host.connect["timeout_s"] * 2 + 5))
+                               stderr=subprocess.PIPE, timeout=t)
         except subprocess.TimeoutExpired:
+            _trace("exec %s path%d TIMEOUT %.2fs" % (host.name, idx, time.time() - _t0))
+            if not mux_heal:
+                attempts.append("path%d:timeout" % idx)
+                last_err = "path %d timed out" % idx
+                continue
             mux = _outer_mux_socket(argv)
             if mux and "%C" not in mux and os.path.exists(mux):
                 # named socket we own: reset exactly this master
@@ -464,6 +489,7 @@ def exec_script(host, script, timeout_s):
             continue
         out = p.stdout.decode("utf-8", "replace")
         err = p.stderr.decode("utf-8", "replace")
+        _trace("exec %s path%d rc=%s %.2fs" % (host.name, idx, p.returncode, time.time() - _t0))
         if p.returncode == 0:
             note_sticky_path(host, idx)
             maybe_spawn_repath_probe(host)
@@ -575,10 +601,13 @@ if [ "$created" = 1 ]; then
   tmux -L bashd send-keys -t __SESS__ -l -- __INIT__
   tmux -L bashd send-keys -t __SESS__ Enter
   sleep 0.3
+  # read/parameter-expansion only: no fork per record (a host with ~2000
+  # records spent >10s here per call when it forked cat+dirname per record)
   for j in "$HOME"/.bashd/jobs/*/session; do
     [ -f "$j" ] || continue
-    if [ "$(cat "$j")" = "__SESS__" ] && [ ! -f "$(dirname "$j")/code" ]; then
-      echo 143 > "$(dirname "$j")/code"
+    s=""; read s < "$j" 2>/dev/null || continue
+    if [ "$s" = "__SESS__" ] && [ ! -f "${j%/session}/code" ]; then
+      echo 143 > "${j%/session}/code"
     fi
   done
 fi
@@ -594,10 +623,13 @@ busy=0
 haveflock=0; command -v flock >/dev/null 2>&1 && haveflock=1
 ref="/tmp/.bashd_bc_ref.$$"
 [ "$haveflock" = 1 ] && { touch -d "@$(( $(date +%s) - __GRACE__ ))" "$ref" 2>/dev/null || ref=""; }
+# builtin read + ${j%/*} — no fork per record (v0.4.3: this loop runs on EVERY
+# submit; with cat+dirname per record a 2000-record host paid >10s per call)
 for j in "$HOME"/.bashd/jobs/*/session; do
   [ -f "$j" ] || continue
-  jd=$(dirname "$j")
-  [ "$(cat "$j")" = "__SESS__" ] || continue
+  s=""; read s < "$j" 2>/dev/null || continue
+  [ "$s" = "__SESS__" ] || continue
+  jd="${j%/session}"
   [ -f "$jd/code" ] && continue
   if [ "$haveflock" = 0 ] || [ ! -f "$jd/lock" ]; then busy=1; break; fi
   [ -n "$ref" ] && [ "$jd/lock" -nt "$ref" ] && { busy=1; break; }
@@ -703,11 +735,14 @@ haveflock=0; command -v flock >/dev/null 2>&1 && haveflock=1
 ref="/tmp/.bashd_ref.$$"
 [ "$haveflock" = 1 ] && { touch -d "@$(( $(date +%s) - __GRACE__ ))" "$ref" 2>/dev/null || ref=""; }
 now=$(date +%s)
+# v0.4.3: finished records are summarized below with a handful of forks in
+# total; this loop forks only per RUNNING record (it used to fork ~7 times
+# per record for every record — minutes on a 2000-record host).
 for d in "$HOME"/.bashd/jobs/*/; do
   [ -d "$d" ] || continue
-  c="-"; [ -f "$d/code" ] && c=$(cat "$d/code")
-  s="-"; [ -f "$d/session" ] && s=$(cat "$d/session")
+  c="-"; { read c < "$d/code" 2>/dev/null || c="-"; }
   if [ "$c" = "-" ] && [ -f "$d/lock" ]; then
+    s="-"; { read s < "$d/session" 2>/dev/null || s="-"; }
     if [ "$s" = "-" ] || ! grep -qx "$s" /tmp/.bashd_sess.$$; then
       echo 143 > "$d/code"; c=143
     elif [ "$haveflock" = 1 ] && [ -n "$ref" ] && [ "$d/lock" -ot "$ref" ] \
@@ -725,6 +760,7 @@ for d in "$HOME"/.bashd/jobs/*/; do
       if [ "$busy" = 0 ]; then echo 143 > "$d/code"; c=143; fi
     fi
   fi
+  [ "$c" = "-" ] || continue
   o=0; e=0
   [ -f "$d/out" ] && o=$(wc -c < "$d/out" | tr -d " ")
   [ -f "$d/err" ] && e=$(wc -c < "$d/err" | tr -d " ")
@@ -734,6 +770,18 @@ for d in "$HOME"/.bashd/jobs/*/; do
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(basename "$d")" "$c" "$o" "$e" "$s" "$age" "$cmd"
 done
 rm -f /tmp/.bashd_sess.$$ ; [ -n "$ref" ] && rm -f "$ref"
+echo "BASHD_FBYTES"
+cat "$HOME"/.bashd/jobs/*/out "$HOME"/.bashd/jobs/*/err 2>/dev/null | wc -c | tr -d " "
+echo "BASHD_FIN"
+fc=0
+for d in "$HOME"/.bashd/jobs/*/; do [ -f "$d/code" ] && fc=$((fc+1)); done
+echo "$fc"
+find "$HOME/.bashd/jobs" -mindepth 2 -maxdepth 2 -name lock -printf '%T@ %h\n' 2>/dev/null \
+  | sort -rn | head -5 | while read -r mt d; do
+  c="-"; read c < "$d/code" 2>/dev/null || continue
+  cmd=$(head -n 1 "$d/run" 2>/dev/null | cut -c1-100 | tr "\t\r" "  ")
+  printf '%s\t%s\t%s\t%s\n' "$(basename "$d")" "$c" "$((now - ${mt%.*}))" "$cmd"
+done
 echo "BASHD_TTYS"
 tmux -L bashd list-sessions -F '#S' 2>/dev/null || true
 echo "BASHD_TTYLOGS"
@@ -795,11 +843,22 @@ def _check_sess_name(s):
     return s
 
 
+def _session_init(session, ulimit_mb):
+    """Session init line typed into every fresh session. The file-size cap is
+    SOFT (ulimit -S): a hard one bound every file a session process wrote,
+    not just captured output — a model-cache/copy of a >512MB file died with
+    SIGXFSZ and `ulimit -f unlimited` could not raise it (2026-11-06,
+    2026-12-10). Sessions created before v0.4.3 keep the hard limit until
+    re-created."""
+    return "ulimit -S -f %d 2>/dev/null; export BASHD_SESSION=%s" % (
+        int(ulimit_mb) * 1024, shq(session))
+
+
 def job_start(host, jid, cmd, cwd=None, env=None, ulimit_mb=None, session="main", dry_run=False):
     _check_sess_name(session)
     if ulimit_mb is None:
         ulimit_mb = host.defaults.get("ulimit_mb", DEFAULT_ULIMIT_MB)
-    init = "ulimit -f %d 2>/dev/null; export BASHD_SESSION=%s" % (int(ulimit_mb) * 1024, shq(session))
+    init = _session_init(session, ulimit_mb)
     # order matters: the submit guard covers session creation (a creator that
     # sleeps mid-ensure while another client submits into the fresh session
     # would stamp that in-flight job as dead), the busy-clear decision, and
@@ -903,7 +962,7 @@ def session_ensure(host, name, ulimit_mb=None, dry_run=False):
     _check_sess_name(name)
     if ulimit_mb is None:
         ulimit_mb = host.defaults.get("ulimit_mb", DEFAULT_ULIMIT_MB)
-    init = "ulimit -f %d 2>/dev/null; export BASHD_SESSION=%s" % (int(ulimit_mb) * 1024, shq(name))
+    init = _session_init(name, ulimit_mb)
     script = SESS_ENSURE.replace("__SESS__", name).replace("__INIT__", shq(init))
     script += 'echo "BASHD_RESULT ok"\n'
     if dry_run:
@@ -1833,18 +1892,34 @@ def _compact_jobs(jobs):
             "recent_finished": recent}
 
 
-def _probe_host(name, host):
+FLEET_PROBE_BUDGET_S = 25    # whole-host budget for the fleet overview (all paths)
+
+
+def _probe_host(name, host, budget_s=None):
+    """One host's piece of the fleet overview. budget_s caps the TOTAL time
+    across all of a host's paths — without it a dead host with N paths cost
+    N x per-path timeout (6 paths x 15s+) and blew the MCP call ceiling for
+    the whole fleet (2026-12-21: `bash_sessions` hung the full 180s)."""
     try:
         script = SESSIONS_TMPL.replace("__GRACE__", str(ORPHAN_GRACE_S))
-        rc, out, err = exec_script(host, script, timeout_s=15)
+        if budget_s:
+            rc, out, err = exec_script(host, script, timeout_s=15,
+                                       deadline=time.time() + budget_s, mux_heal=False)
+        else:
+            rc, out, err = exec_script(host, script, timeout_s=15)
         if rc != 0:
             return {"host": name, "reachable": True, "error": "remote script rc=%s %s" % (rc, err[-200:])}
         jobs, ttys = [], []
         section = None
         tmux_names = []
+        fin_count, fin_bytes = 0, 0
         for line in out.splitlines():
             if line == "BASHD_JOBS":
                 section = "jobs"
+            elif line == "BASHD_FBYTES":
+                section = "fbytes"
+            elif line == "BASHD_FIN":
+                section = "fin_count"
             elif line == "BASHD_TTYS":
                 section = "tty_names"
             elif line == "BASHD_TTYLOGS":
@@ -1858,6 +1933,21 @@ def _probe_host(name, host):
                                  "exit_code": _code_to_int(p[1]), "out_bytes": int(p[2]),
                                  "err_bytes": int(p[3]), "session": p[4],
                                  "age_s": _code_to_int(p[5]), "cmd": p[6]})
+            elif section == "fbytes":
+                if line.isdigit():
+                    fin_bytes = int(line)
+            elif section == "fin_count":
+                if line.isdigit():
+                    fin_count = int(line)
+                section = "fin_recent"
+            elif section == "fin_recent":
+                # the 5 most recent finished records: id, code, age, cmd
+                p = line.split("\t", 3)
+                if len(p) == 4:
+                    jobs.append({"id": "%s:%s" % (name, p[0]), "running": False,
+                                 "exit_code": _code_to_int(p[1]), "out_bytes": 0,
+                                 "session": None, "age_s": _code_to_int(p[2]),
+                                 "cmd": p[3]})
             elif section == "tty_names":
                 if line.strip():
                     tmux_names.append(line.strip())
@@ -1866,8 +1956,11 @@ def _probe_host(name, host):
                 if len(p) == 2:
                     ttys.append({"name": p[0], "id": "%s:tty:%s" % (name, p[0]),
                                  "alive": p[0] in tmux_names, "log_bytes": int(p[1])})
+        comp = _compact_jobs(jobs)
+        comp["finished_count"] = max(fin_count, len(comp["recent_finished"]))
+        comp["finished_out_bytes"] = fin_bytes
         return {"host": name, "reachable": True, "path": "local" if host.local else "ssh",
-                "note": host.notes, "ttys": ttys, **_compact_jobs(jobs)}
+                "note": host.notes, "ttys": ttys, **comp}
     except Unreachable as e:
         return {"host": name, "reachable": False, "error": str(e)}
     except BashdError as e:
@@ -1880,12 +1973,15 @@ def do_sessions(host_name=None, hosts=None):
         targets = {host_name: get_host(host_name, hosts)}
     else:
         targets = hosts
+    fleet = len(targets) > 1
+    budget = FLEET_PROBE_BUDGET_S if fleet else None
     with ThreadPoolExecutor(max_workers=min(8, len(targets) or 1)) as ex:
-        results = list(ex.map(lambda kv: _probe_host(kv[0], kv[1]), sorted(targets.items())))
+        futs = [ex.submit(_probe_host, n, h, budget) for n, h in sorted(targets.items())]
+        results = [f.result() for f in futs]
     return {"ok": True, "hosts": results}
 
 
-def do_prune(host, host_name, dry_run=False, stale_s=None):
+def do_prune(host, host_name, dry_run=False, stale_s=None, keep_last=None, older_than_s=None):
     """Remove finished job dirs and tty logs whose tmux session is dead.
     Before removal, a codeless job is finalized as 143 if its session is gone
     (target reboot, killed session) or — v0.3.1 — if it is a true orphan: lock
@@ -1893,15 +1989,23 @@ def do_prune(host, host_name, dry_run=False, stale_s=None):
     a lock (nothing is executing or queued-startable). With stale_s, a codeless
     job whose out/err have BOTH been quiet for stale_s seconds is finalized
     too — the wedged-executor case; opt-in because a legitimately silent long
-    run could match."""
+    run could match.
+    v0.4.3 keep window: prune used to be all-or-nothing, so it was never run
+    and records piled up (1938 on one fleet host). keep_last=N keeps the N
+    most recent finished records; older_than_s removes only records older
+    than that. Dry-run counts what WOULD go without removing anything."""
     script = r'''
 umask 077
-n=0
+DRY=__DRY__
+n=0; k=0; t=0
 tmux -L bashd list-sessions -F '#S' 2>/dev/null | sort > /tmp/.bashd_alive.$$ || : > /tmp/.bashd_alive.$$
 __STALE_INIT__
 haveflock=0; command -v flock >/dev/null 2>&1 && haveflock=1
 oref=""
 [ "$haveflock" = 1 ] && { oref="/tmp/.bashd_oref.$$"; touch -d "@$(( $(date +%s) - __GRACE__ ))" "$oref" 2>/dev/null || oref=""; }
+fl="/tmp/.bashd_rm.$$"; fk="/tmp/.bashd_keep.$$"
+: > "$fl"; : > "$fk"
+now=$(date +%s)
 for d in "$HOME"/.bashd/jobs/*/; do
   [ -d "$d" ] || continue
   if [ ! -f "$d/code" ] && [ -f "$d/lock" ]; then
@@ -1924,18 +2028,44 @@ for d in "$HOME"/.bashd/jobs/*/; do
 __STALE_CHECK__
     [ "$dead" = 1 ] && echo 143 > "$d/code"
   fi
-  if [ -f "$d/code" ]; then rm -rf "$d" && n=$((n+1)); fi
+  [ -f "$d/code" ] || continue
+  age=0
+  [ -f "$d/lock" ] && age=$((now - $(stat -c %Y "$d/lock" 2>/dev/null || echo "$now")))
+  echo "$age ${d%/}" >> "$fl"
 done
-t=0
+# keep window (v0.4.3): "age" ascending = newest first; what fails the
+# window goes to the keep list, the rest is removed.
+__WINDOW__
+while read -r age d; do
+  [ -n "$d" ] || continue
+  if [ "$DRY" = 1 ]; then echo "would-rm-job $d"; else rm -rf "$d"; fi
+  n=$((n+1))
+done < "$fl"
+while read -r age d; do k=$((k+1)); done < "$fk"
+rm -f "$fl" "$fk"; [ -n "$oref" ] && rm -f "$oref"
 for l in "$HOME"/.bashd/tmux/*.log; do
   [ -f "$l" ] || continue
   b=$(basename "$l" .log)
-  grep -qx "$b" /tmp/.bashd_alive.$$ || { rm -f "$l" && t=$((t+1)); }
+  if ! grep -qx "$b" /tmp/.bashd_alive.$$; then
+    if [ "$DRY" = 1 ]; then echo "would-rm-log $l"; else rm -f "$l"; fi
+    t=$((t+1))
+  fi
 done
-rm -f /tmp/.bashd_alive.$$ ; [ -n "$oref" ] && rm -f "$oref"
-echo "BASHD_PRUNED jobs=$n logs=$t"
+rm -f /tmp/.bashd_alive.$$
+echo "BASHD_PRUNED jobs=$n logs=$t kept=$k dry=$DRY"
 '''
     script = script.replace("__GRACE__", str(ORPHAN_GRACE_S))
+    script = script.replace("__DRY__", "1" if dry_run else "0")
+    keep_last = int(keep_last) if keep_last else None
+    older = int(older_than_s) if older_than_s else None
+    if keep_last or older:
+        cond = " && ".join((["NR > %d" % keep_last] if keep_last else []) +
+                           (["$1 > %d" % older] if older else []))
+        window = ('sort -n "$fl" | awk \'!(%s)\' > "$fk"; '
+                  'sort -n "$fl" | awk \'%s\' > "$fl".new; mv "$fl".new "$fl"') % (cond, cond)
+    else:
+        window = ":"
+    script = script.replace("__WINDOW__", window)
     if stale_s:
         script = script.replace(
             "__STALE_INIT__",
@@ -1946,16 +2076,76 @@ echo "BASHD_PRUNED jobs=$n logs=$t"
             '    if [ "$dead" = 0 ] && [ -n "$ref" ] && [ "$d/out" -ot "$ref" ] '
             '&& [ "$d/err" -ot "$ref" ]; then dead=1; fi\n')
     script = script.replace("__STALE_INIT__", "").replace("__STALE_CHECK__", "")
-    if dry_run:
-        return {"dry_run": exec_argv_preview(host, script)}
-    out = exec_script(host, script, timeout_s=60)[1]
-    m = re.search(r"BASHD_PRUNED jobs=(\d+) logs=(\d+)", out)
+    out = exec_script(host, script, timeout_s=120)[1]
+    m = re.search(r"BASHD_PRUNED jobs=(\d+) logs=(\d+) kept=(\d+) dry=(\d)", out)
     if not m:
         raise BashdError("prune: unexpected output from %s" % host_name)
     res = {"ok": True, "host": host_name, "jobs_removed": int(m.group(1)),
-           "tty_logs_removed": int(m.group(2))}
+           "tty_logs_removed": int(m.group(2)), "jobs_kept": int(m.group(3))}
+    if dry_run:
+        would = [ln.split(" ", 1)[1] for ln in out.splitlines() if ln.startswith("would-rm-")]
+        res["dry_run"] = True
+        res["would_remove_count"] = len(would)
+        res["would_remove"] = would[:20]
     if stale_s:
         res["stale_s"] = int(stale_s)
+    if keep_last:
+        res["keep_last"] = keep_last
+    if older:
+        res["older_than_s"] = older
+    return res
+
+
+def do_gc(host, host_name, idle_s, apply=False, match=None):
+    """Kill persistent tty sessions that are IDLE: last pane activity older
+    than idle_s AND the pane sitting at a shell prompt AND no codeless
+    (unfinalized) bashd job belonging to the session. One-off sessions named
+    after a task were never closed (24 on one fleet host, 15 alive, on a
+    RAM-pressed box). Dry-run by default — apply=True kills. Logs are kept
+    (prune removes them later as dead-session logs). match = shell glob on
+    the session name (e.g. "qcheck*") to restrict gc to some sessions only."""
+    script = r'''
+umask 077
+now=$(date +%s)
+haveflock=0; command -v flock >/dev/null 2>&1 && haveflock=1
+tmux -L bashd list-sessions -F '#{session_name} #{session_activity} #{pane_current_command}' 2>/dev/null \
+| while read -r name act cmd; do
+  [ -n "$name" ] || continue
+  case "$name" in __MATCH__) : ;; *) continue ;; esac
+  case "$cmd" in bash|sh|zsh|dash|ksh|fish) : ;; *) echo "skip $name (running: $cmd)"; continue ;; esac
+  idle=$((now - act))
+  if [ "$idle" -lt __IDLE__ ]; then echo "keep $name (idle ${idle}s)"; continue; fi
+  if [ "$haveflock" = 1 ]; then
+    for j in "$HOME"/.bashd/jobs/*/session; do
+      [ -f "$j" ] || continue
+      s=""; read s < "$j" 2>/dev/null || continue
+      [ "$s" = "$name" ] || continue
+      [ -f "${j%/session}/code" ] && continue
+      flock -n "${j%/session}/lock" true 2>/dev/null || { echo "skip $name (job executing)"; continue 2; }
+      echo "skip $name (unfinalized job)"; continue 2
+    done
+  fi
+  if [ "__APPLY__" = 1 ]; then
+    tmux -L bashd kill-session -t "$name" 2>/dev/null && echo "killed $name (idle ${idle}s)" || echo "skip $name (vanished)"
+  else
+    echo "would-kill $name (idle ${idle}s)"
+  fi
+done
+echo "BASHD_GC_DONE"
+'''
+    script = script.replace("__IDLE__", str(int(idle_s))).replace("__APPLY__", "1" if apply else "0")
+    script = script.replace("__MATCH__", match or "*")
+    out = exec_script(host, script, timeout_s=60)[1]
+    if "BASHD_GC_DONE" not in out:
+        raise BashdError("gc: unexpected output from %s" % host_name)
+    res = {"ok": True, "host": host_name, "applied": bool(apply), "idle_s": int(idle_s),
+           "would_kill": [], "killed": [], "skipped": [], "kept": [], "detail": []}
+    for ln in out.splitlines():
+        parts = ln.split(" ", 1)
+        if len(parts) == 2 and parts[0] in ("would-kill", "killed", "skip", "keep"):
+            res[{"would-kill": "would_kill", "killed": "killed",
+                 "skip": "skipped", "keep": "kept"}[parts[0]]].append(parts[1].split(" ", 1)[0])
+            res["detail"].append(ln)
     return res
 
 
@@ -2857,8 +3047,14 @@ def mcp_tools():
             "jobs are listed in full (id, cmd, age, sizes, session); finished jobs "
             "are summarized (count + bytes + the 5 most recent with exit codes) so "
             "a busy host stays readable. Also lists tty sessions (alive/log size). "
-            "Stale 'running' records are self-healed to 143 here (v0.3.1).",
-         "inputSchema": _schema({"host": _s("string", "Restrict to one host alias")})},
+            "Stale 'running' records are self-healed to 143 here (v0.3.1). Whole-fleet "
+            "probes are bounded (%d" % FLEET_PROBE_BUDGET_S + " per host across all paths). gc_days=N: instead list "
+            "the IDLE sessions (shell at prompt, no job, no activity for N days) that "
+            "would be killed; gc_apply=true kills them.",
+         "inputSchema": _schema({"host": _s("string", "Restrict to one host alias"),
+                                 "gc_days": _s("number", "List idle sessions older than N days"),
+                                 "gc_apply": _s("boolean", "Kill the listed idle sessions"),
+                                 "gc_match": _s("string", "Shell glob on session name (e.g. qcheck*) to restrict gc")})},
         {"name": "bash_prune", "description":
             "Remove finished batch-job records and tty logs of dead sessions from a "
             "host's ~/.bashd (live sessions are never touched). Codeless jobs are "
@@ -2866,9 +3062,15 @@ def mcp_tools():
             "true orphans (lock free, quiet for 15 min, nothing executing in their "
             "session — v0.3.1 self-heal). stale_s (optional): also reap codeless jobs "
             "quiet this many seconds even while held — opt-in, a silent long run "
-            "could match.",
+            "could match. keep_last=N keeps the N most recent finished records, "
+            "older_than_s removes only older ones (without either, EVERY finished "
+            "record goes) — use one of them for routine pruning. dry_run=true reports "
+            "what would be removed.",
          "inputSchema": _schema({"host": _s("string", "Host alias"),
-                                 "stale_s": _s("number", "Reap jobs quiet for this many seconds")},
+                                 "stale_s": _s("number", "Reap jobs quiet for this many seconds"),
+                                 "keep_last": _s("integer", "Keep the N most recent finished records"),
+                                 "older_than_s": _s("number", "Remove only finished records older than this (s)"),
+                                 "dry_run": _s("boolean", "Report only, remove nothing")},
                                 ["host"])},
         {"name": "bash_hosts", "description":
             "Show the host registry (aliases, paths with cost, notes, defaults) plus the "
@@ -2885,10 +3087,15 @@ def mcp_dispatch(name, args):
     if name == "bash_hosts":
         return do_paths(args.get("host"), bool(args.get("repath")))
     if name == "bash_sessions":
+        if args.get("gc_days") is not None:
+            h = get_host(args.get("host", "local"), hosts)
+            return do_gc(h, h.name, float(args["gc_days"]) * 86400,
+                         apply=bool(args.get("gc_apply")), match=args.get("gc_match"))
         return do_sessions(args.get("host"), hosts)
     if name == "bash_prune":
         h = get_host(args.get("host", "local"), hosts)
-        return do_prune(h, h.name, stale_s=args.get("stale_s"))
+        return do_prune(h, h.name, stale_s=args.get("stale_s"), keep_last=args.get("keep_last"),
+                        older_than_s=args.get("older_than_s"), dry_run=bool(args.get("dry_run")))
     if name == "bash_run":
         h = get_host(args.get("host", "local"), hosts)
         return do_run(h, args["cmd"], float(args.get("timeout_s", 120)),
@@ -2991,6 +3198,10 @@ def cli_paths(a):
 
 
 def cli_sessions(a):
+    if a.gc_days is not None:
+        h = get_host(a.host or "local")
+        _print(do_gc(h, h.name, a.gc_days * 86400, apply=a.apply, match=a.match))
+        return
     _print(do_sessions(a.host))
 
 
@@ -3032,7 +3243,8 @@ def cli_signal(a):
 
 def cli_prune(a):
     h = get_host(a.host)
-    _print(do_prune(h, h.name, a.dry_run, stale_s=a.stale_s))
+    _print(do_prune(h, h.name, a.dry_run, stale_s=a.stale_s, keep_last=a.keep_last,
+                    older_than_s=a.older_than_s))
 
 
 def cli_term(a):
@@ -3101,6 +3313,11 @@ def build_parser():
 
     p = sub.add_parser("sessions", help="fleet overview (jobs + ttys per host)")
     p.add_argument("host", nargs="?")
+    p.add_argument("--gc", dest="gc_days", type=float, default=None, metavar="DAYS",
+                   help="instead of the overview: list idle sessions (shell at prompt, no job, "
+                        "no activity for DAYS) that would be killed")
+    p.add_argument("--apply", action="store_true", help="with --gc: actually kill them")
+    p.add_argument("--match", help="with --gc: only sessions whose name matches this shell glob")
     p.set_defaults(fn=cli_sessions)
 
     p = sub.add_parser("prune", help="remove finished job records + dead tty logs on a host")
@@ -3108,7 +3325,11 @@ def build_parser():
     p.add_argument("--stale", dest="stale_s", type=float, default=None,
                    help="also reap codeless jobs quiet this many seconds "
                         "(session alive but wedged; opt-in)")
-    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--keep-last", dest="keep_last", type=int, default=None,
+                   help="keep the N most recent finished records (prune is otherwise all-or-nothing)")
+    p.add_argument("--older-than", dest="older_than_s", type=float, default=None,
+                   help="remove only finished records older than this many seconds")
+    p.add_argument("--dry-run", action="store_true", help="report what would be removed, remove nothing")
     p.set_defaults(fn=cli_prune)
 
     p = sub.add_parser("hosts", help="show host registry")
@@ -3853,6 +4074,74 @@ def selftest():
         r = do_prune(H, "local", stale_s=1)
         exec_script(H, "test ! -d \"$HOME/.bashd/jobs/%s\"" % jid, 10)
     check("prune --stale reaps quiet codeless jobs", t_prune_stale)
+
+    def t_prune_window():
+        # keep_last / older_than keep the recent records, dry-run removes nothing
+        sess = "st" + secrets.token_hex(3)
+        ids = []
+        for i in range(4):
+            jid = stid()
+            job_start(H, jid, "echo w%d" % i, session=sess)
+            w = do_wait(H, "job", jid, timeout_s=10)
+            assert w["status"] == "done", w
+            ids.append(jid)
+            time.sleep(1.05)  # distinct lock mtimes (window ranks by age)
+        d = do_prune(H, "local", keep_last=2, dry_run=True)
+        assert d["dry_run"] and d["jobs_kept"] >= 2 and d["would_remove_count"] >= 2, d
+        exec_script(H, "test -d \"$HOME/.bashd/jobs/%s\"" % ids[0], 10)  # nothing removed
+        r = do_prune(H, "local", keep_last=2)
+        assert r["jobs_kept"] == 2 and r["jobs_removed"] >= 2, r
+        exec_script(H, "test -d \"$HOME/.bashd/jobs/%s\" && test -d \"$HOME/.bashd/jobs/%s\""
+                    % (ids[-1], ids[-2]), 10)  # the two newest survive
+        exec_script(H, "test ! -d \"$HOME/.bashd/jobs/%s\"" % ids[0], 10)
+        o = do_prune(H, "local", older_than_s=3600)
+        assert o["jobs_removed"] == 0 and o["jobs_kept"] >= 2, o  # nothing that old
+    check("prune keep window (keep_last / older_than / dry-run)", t_prune_window)
+
+    def t_gc():
+        sess = "st" + secrets.token_hex(3)
+        do_start(H, None, "tty", sess)
+        time.sleep(1.2)  # session_activity now ~1s old
+        g = do_gc(H, "local", 3600, match=sess)
+        assert sess in g["kept"] and sess not in g["would_kill"], g
+        g = do_gc(H, "local", 0, match=sess)  # idle window 0s, shell at prompt -> listed only
+        assert sess in g["would_kill"] and not g["killed"], g
+        g = do_gc(H, "local", 0, apply=True, match=sess)  # match keeps real sessions safe
+        assert g["killed"] == [sess], g
+        rc = exec_script(H, "tmux -L bashd has-session -t %s" % sess, 10)[0]
+        assert rc != 0, "session survived gc --apply"
+        # a session with something running instead of the prompt is never a target
+        sess2 = "st" + secrets.token_hex(3)
+        do_start(H, None, "tty", sess2)
+        exec_script(H, "tmux -L bashd send-keys -t %s -l -- 'sleep 30'; "
+                       "tmux -L bashd send-keys -t %s Enter" % (sess2, sess2), 10)
+        time.sleep(1.0)
+        g = do_gc(H, "local", 0, apply=True, match=sess2)
+        assert sess2 not in g["killed"] and sess2 in g["skipped"], g
+    check("sessions --gc: idle session listed then killed, busy session skipped", t_gc)
+
+    def t_no_fork_per_record():
+        # v0.4.3: the submit path must not fork per job record; cap is soft
+        assert "$(cat " not in SESS_BUSYCLEAR and "$(dirname" not in SESS_BUSYCLEAR
+        assert "$(cat " not in SESS_ENSURE and "$(dirname" not in SESS_ENSURE
+        init = _session_init("st_ul", 512)
+        assert init.startswith("ulimit -S -f 524288 2>/dev/null;"), init
+    check("submit scripts use builtins (no fork per record) + soft ulimit", t_no_fork_per_record)
+
+    def t_deadline():
+        # a deadline already passed: no path is even started
+        hh = Host("st_dead", {"ssh": "u@203.0.113.1",
+                              "paths": [{"args": ["-o", "ProxyCommand=true"]}] * 2})
+        try:
+            exec_script(hh, "true", 5, deadline=time.time() - 1)
+            assert False, "expected BashdError"
+        except (Unreachable, BashdError) as e:
+            assert "deadline" in str(e), e
+        # the fleet probe stays bounded on an unroutable host
+        t0 = time.time()
+        r = _probe_host("st_dead", hh, 4)
+        assert time.time() - t0 < 12 and r["reachable"] is False, (r, time.time() - t0)
+    check("exec deadline + bounded fleet probe", t_deadline)
 
     def t_cleanup():
         # selftest jobs live on the real local substrate (~/.bashd) — remove our st* artifacts
