@@ -1,0 +1,53 @@
+# Publish to PyPI when a v* tag is pushed. Uses PyPI trusted publishing
+# (OIDC) — no tokens in this repo. One-time setup on the PyPI side:
+# create the `bashd` project, then Project -> Settings -> Publishing -> add
+# a GitHub trusted publisher for Mikhael-Danilov/bashd, workflow
+# publish.yml, environment pypi.
+name: Publish to PyPI
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: tag matches pyproject.toml and the script
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PP=$(python3 -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          SC=$(python3 bashd --version | awk '{print $2}')
+          echo "tag=$TAG pyproject=$PP script=$SC"
+          [ "$TAG" = "$PP" ] && [ "$TAG" = "$SC" ]
+      - name: selftest
+        run: |
+          sudo apt-get update && sudo apt-get install -y tmux util-linux
+          python3 bashd selftest
+      - name: build sdist + wheel
+        run: pipx run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write   # OIDC for trusted publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

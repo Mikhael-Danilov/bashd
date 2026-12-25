@@ -61,7 +61,7 @@ try:  # term (v0.4) is POSIX-only; everything else keeps working without these
 except ImportError:
     fcntl = struct = termios = tty = None
 
-VERSION = "0.4.4"
+VERSION = "0.4.5"
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ENVKEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DEFAULT_MAX_BYTES = 16384      # per-stream bytes returned per read
@@ -74,6 +74,7 @@ DEFAULT_ULIMIT_MB = 512        # soft file size cap (blocks) for sessions (0 = o
 PROBE_MIN_BACKOFF = 30.0      # s between auto repath probes (doubles on failure)
 PROBE_MAX_BACKOFF = 900.0     # cap for the probe backoff growth
 ORPHAN_GRACE_S = 900          # a codeless job younger than this is never orphan-finalized
+MCP_CALL_BUDGET_S = 160.0     # wall budget for bash_run/bash_wait under a harness tool ceiling (BASHD_MCP_BUDGET_S; 0 = off)
 
 HOME_DIR = os.environ.get("BASHD_HOME", os.path.expanduser("~/.bashd"))
 
@@ -439,10 +440,13 @@ def exec_script(host, script, timeout_s, deadline=None, mux_heal=True):
     attempt trail. Raises Unreachable if no path connects. 'local' runs locally.
     deadline (absolute time.time()) caps the WHOLE call across all paths: a
     path gets at most the time left, and no further path is started once it
-    has passed. mux_heal=False leaves ControlMasters alone on timeout (the
+    has passed (a path cut by the deadline never triggers mux healing).
+    mux_heal=False leaves ControlMasters alone on timeout (the
     fleet probe's short budget must not kill a slow-but-healthy link's master)."""
     if host.local:
         try:
+            if deadline is not None:
+                timeout_s = max(0.5, min(timeout_s, deadline - time.time()))
             p = subprocess.run(["/bin/sh", "-s"], input=script.encode(),
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                timeout=timeout_s)
@@ -469,6 +473,12 @@ def exec_script(host, script, timeout_s, deadline=None, mux_heal=True):
                                stderr=subprocess.PIPE, timeout=t)
         except subprocess.TimeoutExpired:
             _trace("exec %s path%d TIMEOUT %.2fs" % (host.name, idx, time.time() - _t0))
+            if deadline is not None and time.time() >= deadline - 1.5:
+                # the call's own wall budget ran out on this path: our clock,
+                # not evidence of a wedged master — leave the muxes alone
+                attempts.append("path%d:deadline" % idx)
+                last_err = "path %d hit the call deadline" % idx
+                continue
             if not mux_heal:
                 attempts.append("path%d:timeout" % idx)
                 last_err = "path %d timed out" % idx
@@ -677,9 +687,19 @@ else
 fi
 '''
 
-# signal = Ctrl-C into the job's session. Interactive bash DISCARDS pending
-# input on SIGINT (the code-capture line would be eaten), so after a short
-# grace we write 128+2 ourselves if the shell hasn't.
+# signal on a job. INT = Ctrl-C into the session (exit 130). TERM/HUP/KILL =
+# TARGETED first: a job's eval runs in the session shell itself and its
+# children inherit fd 8 (the job lock), so every process holding that fd
+# except the pane's shell belongs to the job (Linux /proc) — they get the
+# signal and the session is left alone. Then Ctrl-C anyway, so the shell
+# aborts the REST of the command line instead of marching on to its next
+# step over a dead child. Limits: the Ctrl-C lands a few ms after the kill,
+# so a next step that starts instantly (a builtin, an echo) still runs — only
+# a step still running then is interrupted; and a job whose own shell ignores
+# SIGINT (trap '' INT) shrugs the Ctrl-C off and continues its line.
+# Interactive bash DISCARDS pending input on SIGINT, so the code line is
+# never typed separately; after a short grace we write 128+sig ourselves if
+# the shell hasn't.
 JOB_SIGNAL_TMPL = r'''
 d="$HOME/.bashd/jobs/__ID__"
 if [ -f "$d/code" ]; then echo "BASHD_RESULT dead"; exit 0; fi
@@ -688,11 +708,21 @@ if [ -z "$S" ] || ! tmux -L bashd has-session -t $S 2>/dev/null; then
   echo "$((128 + __SIGNUM__))" > "$d/code"
   echo "BASHD_RESULT dead"; exit 0
 fi
+n=0
+if [ "__SIGNUM__" != 2 ] && [ -d /proc/self/fd ]; then
+  shell=$(tmux -L bashd list-panes -t $S -F '#{pane_pid}' 2>/dev/null | head -n 1)
+  for fd in /proc/[0-9]*/fd/*; do
+    [ "$fd" -ef "$d/lock" ] || continue
+    p=${fd#/proc/}; p=${p%/fd/*}
+    [ "$p" = "$shell" ] && continue
+    kill -__SIGNUM__ "$p" 2>/dev/null && n=$((n+1))
+  done
+fi
 tmux -L bashd send-keys -t $S C-c
 i=0
 while [ $i -lt 10 ] && ! [ -f "$d/code" ]; do sleep 0.3; i=$((i+1)); done
-[ -f "$d/code" ] || echo 130 > "$d/code"
-echo "BASHD_RESULT ctrl-c"
+[ -f "$d/code" ] || echo "$((128 + __SIGNUM__))" > "$d/code"
+if [ "$n" = 0 ]; then echo "BASHD_RESULT ctrl-c"; else echo "BASHD_RESULT targeted"; fi
 '''
 
 TTY_READ_TMPL = r'''
@@ -859,7 +889,8 @@ def _session_init(session, ulimit_mb):
         int(ulimit_mb) * 1024, shq(session))
 
 
-def job_start(host, jid, cmd, cwd=None, env=None, ulimit_mb=None, session="main", dry_run=False):
+def job_start(host, jid, cmd, cwd=None, env=None, ulimit_mb=None, session="main", dry_run=False,
+              deadline=None):
     _check_sess_name(session)
     _check_env_keys(env)
     if ulimit_mb is None:
@@ -879,7 +910,7 @@ def job_start(host, jid, cmd, cwd=None, env=None, ulimit_mb=None, session="main"
                .replace("__LINE_PLAIN__", shq(_submit_line(jid, "plain"))))
     if dry_run:
         return {"dry_run": exec_argv_preview(host, script)}
-    out = exec_script(host, script, timeout_s=60)[1]
+    out = exec_script(host, script, timeout_s=60, deadline=deadline)[1]
     m = re.search(r"BASHD_RESULT (\S+)", out)
     state = m.group(1) if m else "unknown"
     if state == "no-tmux":
@@ -924,7 +955,8 @@ def exec_argv_preview(host, script):
     return {"argv": _ssh_argv_for_path(host, host.paths[0]), "stdin": script}
 
 
-def job_read(host, jid, cursor_out=0, cursor_err=0, max_bytes=DEFAULT_MAX_BYTES, dry_run=False):
+def job_read(host, jid, cursor_out=0, cursor_err=0, max_bytes=DEFAULT_MAX_BYTES, dry_run=False,
+             deadline=None):
     script = (JOB_READ_TMPL.replace("__ID__", jid)
               .replace("__CO__", str(int(cursor_out)))
               .replace("__CE__", str(int(cursor_err)))
@@ -932,7 +964,7 @@ def job_read(host, jid, cursor_out=0, cursor_err=0, max_bytes=DEFAULT_MAX_BYTES,
               .replace("__GRACE__", str(ORPHAN_GRACE_S)))
     if dry_run:
         return {"dry_run": exec_argv_preview(host, script)}
-    out = exec_script(host, script, timeout_s=60)[1].strip()
+    out = exec_script(host, script, timeout_s=60, deadline=deadline)[1].strip()
     lines = out.splitlines()
     if lines and "BASHD_ENOENT" in lines[-1]:
         raise NotFound("no such job %r on %s" % (jid, host.name))
@@ -988,14 +1020,15 @@ def session_ensure(host, name, ulimit_mb=None, dry_run=False):
     return state
 
 
-def tty_read(host, name, cursor=0, max_bytes=DEFAULT_MAX_BYTES, screen=False, dry_run=False):
+def tty_read(host, name, cursor=0, max_bytes=DEFAULT_MAX_BYTES, screen=False, dry_run=False,
+             deadline=None):
     script = (TTY_READ_TMPL.replace("__NAME__", name)
               .replace("__CO__", str(int(cursor)))
               .replace("__MAX__", str(int(max_bytes)))
               .replace("__SCREEN__", "1" if screen else "0"))
     if dry_run:
         return {"dry_run": exec_argv_preview(host, script)}
-    out = exec_script(host, script, timeout_s=60)[1].strip()
+    out = exec_script(host, script, timeout_s=60, deadline=deadline)[1].strip()
     try:
         env = json.loads(out.splitlines()[-1] if out else "{}")
     except ValueError:
@@ -1614,12 +1647,34 @@ def _tail_cap(s, cap):
     return s[dropped:], dropped
 
 
+def _past(deadline, margin=None, t0=None):
+    """True once a call's wall budget is (nearly) spent. The margin reserves
+    time for the return trip; it is a slice of the budget itself (cap 2 s) so
+    that a short budget is not mostly margin."""
+    if deadline is None:
+        return False
+    if margin is None:
+        margin = min(2.0, max(0.1, ((deadline - t0) if t0 else 4.0) * 0.05))
+    return time.time() >= deadline - margin
+
+
 def do_run(host, cmd, timeout_s=120, max_bytes=DEFAULT_MAX_BYTES, cwd=None, env=None,
-           jid=None, ulimit_mb=None, session="main", dry_run=False):
+           jid=None, ulimit_mb=None, session="main", dry_run=False, deadline=None):
+    """deadline (absolute time.time()) is a wall budget for the WHOLE call:
+    submit and every poll are cut to fit it, and the call returns before the
+    budget is spent — with the job id, status running, timed_out=True —
+    instead of being killed from above by a harness tool ceiling (which
+    loses the response, id included). timeout_s alone cannot guarantee that:
+    one poll on a host with several dead paths can outlast it by minutes."""
     if dry_run:
         return job_start(host, "previewid", cmd, cwd, env, ulimit_mb, session=session, dry_run=True)
     jid = jid or new_id()
     t0 = time.time()
+    spent = lambda: _past(deadline, t0=t0)  # noqa: E731
+    res = {"ok": True, "id": "%s:%s" % (host.name, jid), "host": host.name,
+           "status": "running", "exit_code": None,
+           "stdout": "", "stderr": "", "cursor_out": 0, "cursor_err": 0,
+           "duration_s": None, "timed_out": False, "note": host.notes}
     # Mid-command failover at entry: if every path is down right now, keep
     # retrying the submit for a short grace — it is idempotent by id, and the
     # substrate tolerates it landing late.
@@ -1627,17 +1682,22 @@ def do_run(host, cmd, timeout_s=120, max_bytes=DEFAULT_MAX_BYTES, cwd=None, env=
     submit_retries = 0
     while True:
         try:
-            state = job_start(host, jid, cmd, cwd, env, ulimit_mb, session=session)
+            state = job_start(host, jid, cmd, cwd, env, ulimit_mb, session=session,
+                              deadline=deadline)
             break
         except Unreachable:
-            if time.time() - t0 >= grace:
+            if spent() or time.time() - t0 >= grace:
                 raise
             submit_retries += 1
             time.sleep(1.0)
-    res = {"ok": True, "id": "%s:%s" % (host.name, jid), "host": host.name,
-           "start_state": state, "status": "running", "exit_code": None,
-           "stdout": "", "stderr": "", "cursor_out": 0, "cursor_err": 0,
-           "duration_s": None, "timed_out": False, "note": host.notes}
+        except BashdError as e:
+            if not spent():
+                raise
+            # cut mid-submit: the job may or may not have landed. The id is
+            # still worth returning — a retry with it is idempotent.
+            res.update(ok=False, status="submit-unknown", error=str(e)[:300])
+            return res
+    res["start_state"] = state
     if submit_retries:
         res["submit_retries"] = submit_retries
     if state == "done-exists":
@@ -1652,7 +1712,12 @@ def do_run(host, cmd, timeout_s=120, max_bytes=DEFAULT_MAX_BYTES, cwd=None, env=
     while True:
         time.sleep(poll)
         try:
-            r = job_read(host, jid, res["cursor_out"], res["cursor_err"], READ_CHUNK)
+            r = job_read(host, jid, res["cursor_out"], res["cursor_err"], READ_CHUNK,
+                         deadline=deadline)
+            if spent():
+                # polls came back fine, the clock did not
+                res["timed_out"] = True
+                break
         except NotFound as e:
             # the job dir is gone target-side: the submit never landed or the
             # substrate was wiped — waiting out the timeout cannot bring it back
@@ -1666,8 +1731,9 @@ def do_run(host, cmd, timeout_s=120, max_bytes=DEFAULT_MAX_BYTES, cwd=None, env=
             continue
         except (Unreachable, BashdError) as e:
             link_drops += 1
-            if time.time() - t0 >= timeout_s:
-                res["dropped_link"] = str(e)
+            if spent() or time.time() - t0 >= timeout_s:
+                res["timed_out"] = True
+                res["dropped_link"] = str(e)[:300]
                 res["link_drops"] = link_drops
                 break
             time.sleep(min(1.0 * link_drops, 5.0))
@@ -1706,7 +1772,9 @@ def do_run(host, cmd, timeout_s=120, max_bytes=DEFAULT_MAX_BYTES, cwd=None, env=
 
 
 def do_wait(host, kind, key, timeout_s=120, until="exit", pattern=None, idle_s=2.0,
-            max_bytes=DEFAULT_MAX_BYTES, until_reachable=False, dry_run=False):
+            max_bytes=DEFAULT_MAX_BYTES, until_reachable=False, dry_run=False, wall=None):
+    """wall (absolute time.time()): same wall budget as do_run's deadline — a
+    wait never outlives it; it returns its running/link_lost result instead."""
     if dry_run:
         return {"dry_run": "wait is runtime-only"}
     rx = re.compile(pattern, re.MULTILINE) if pattern else None
@@ -1715,9 +1783,19 @@ def do_wait(host, kind, key, timeout_s=120, until="exit", pattern=None, idle_s=2
     t0 = time.time()
     deadline = t0 + timeout_s
     if kind == "job":
-        read = lambda co, ce: job_read(host, key, co, ce, READ_CHUNK)
+        read = lambda co, ce: job_read(host, key, co, ce, READ_CHUNK, deadline=wall)
     else:
-        read = lambda co, ce: tty_read(host, key, co, READ_CHUNK)
+        read = lambda co, ce: tty_read(host, key, co, READ_CHUNK, deadline=wall)
+
+    def link_lost(e):
+        res = {"ok": True, "status": "running", "link_lost": True,
+               "link_error": str(e)[:300], "waited_s": round(time.time() - t0, 2)}
+        if link_drops:
+            res["link_drops"] = link_drops
+        return _wait_result(res, acc, max_bytes, match)
+
+    def wall_spent():
+        return _past(wall, t0=t0)
 
     cur_o = cur_e = 0
     try:
@@ -1733,6 +1811,8 @@ def do_wait(host, kind, key, timeout_s=120, until="exit", pattern=None, idle_s=2
         # until_reachable (that flag is for transports, not for lost records)
         raise
     except (Unreachable, BashdError) as e:
+        if wall_spent():
+            return link_lost(e)
         if not until_reachable:
             raise
         first, entry_unreachable = None, str(e)
@@ -1777,6 +1857,12 @@ def do_wait(host, kind, key, timeout_s=120, until="exit", pattern=None, idle_s=2
                 cur_o = r["cursor"]
                 alive = r["alive"]
             backoff = 1.0
+            if wall_spent():
+                res = {"ok": True, "status": "running", "budget_spent": True,
+                       "waited_s": round(time.time() - t0, 2)}
+                if link_drops:
+                    res["link_drops"] = link_drops
+                return _wait_result(res, acc, max_bytes, match)
         except NotFound as e:
             # job dir gone target-side: waiting cannot bring it back (v0.4.2)
             notfound += 1
@@ -1790,12 +1876,8 @@ def do_wait(host, kind, key, timeout_s=120, until="exit", pattern=None, idle_s=2
             continue
         except (Unreachable, BashdError) as e:
             link_drops += 1
-            if time.time() >= deadline:
-                res = {"ok": True, "status": "running", "link_lost": True,
-                       "link_error": str(e), "waited_s": round(time.time() - t0, 2)}
-                if link_drops:
-                    res["link_drops"] = link_drops
-                return _wait_result(res, acc, max_bytes, match)
+            if wall_spent() or time.time() >= deadline:
+                return link_lost(e)
             time.sleep(min(backoff, max(0.1, deadline - time.time())))
             backoff = min(backoff * 2, 5)
             continue
@@ -2104,6 +2186,180 @@ echo "BASHD_PRUNED jobs=$n logs=$t kept=$k dry=$DRY"
     if older:
         res["older_than_s"] = older
     return res
+
+
+def _cp_split(spec, hosts):
+    """'alias:path' -> (host, path) for a known alias (ssh config aliases do
+    not count: only names bashd knows carry paths); anything else is local."""
+    name, sep, rest = spec.partition(":")
+    if sep and name in hosts and rest:
+        return hosts[name], rest
+    return None, spec
+
+
+def _cp_argv(host, path, rcmd):
+    """ssh argv (one configured path) that runs the shell string rcmd on the
+    target. A nested hop joins its args into a command line for the HOP
+    shell, so the inner command travels as one quoted word — unquoted, its
+    redirections would run on the relay."""
+    argv = _ssh_argv_for_path(host, path)
+    return argv + [shq(rcmd) if path["type"] == "hop" else rcmd]
+
+
+def _cp_stream(host, rcmd, sender=None, receiver=None, capture=False):
+    """Run rcmd on the host over its paths (sticky-first, falling back on
+    transport failure; a real remote failure is reported, not retried), with
+    sender's stdout wired to ssh stdin and ssh stdout to receiver stdin.
+    capture=True collects the remote stdout (a short line) and returns
+    (idx, text)."""
+    attempts = []
+    for idx in _path_order(host):
+        argv = (["/bin/sh", "-c", rcmd] if host.local
+                else _cp_argv(host, host.paths[idx], rcmd))
+        src_rc = 0
+        try:
+            sp = sender() if sender else None
+            tp = receiver() if receiver else None
+            p = subprocess.Popen(argv, stdin=(sp.stdout if sp else subprocess.DEVNULL),
+                                 stdout=(tp.stdin if tp else (subprocess.PIPE if capture
+                                                               else subprocess.DEVNULL)),
+                                 stderr=subprocess.PIPE)
+        except OSError as e:
+            raise BashdError("cp: cannot start transfer: %s" % e)
+        try:
+            if sp:
+                sp.stdout.close()
+            out = p.stdout.read().decode("utf-8", "replace") if capture else ""
+            err = p.stderr.read().decode("utf-8", "replace")
+            rc = p.wait()
+            if sp:
+                src_rc = sp.wait()
+            if tp:
+                tp.stdin.close()
+                dst_rc = tp.wait()
+            else:
+                dst_rc = 0
+        except BaseException:
+            p.kill()
+            raise
+        finally:
+            p.stderr.close()
+        # a dead ssh breaks the sender/receiver pipes too: their rc is a
+        # symptom, the ssh side (rc / stderr) is the cause
+        if src_rc and rc == 0:
+            raise BashdError("cp: packing the source failed (%s)" % err.strip()[-200:])
+        if dst_rc and rc == 0:
+            raise BashdError("cp: unpacking locally failed")
+        if rc == 0 and dst_rc == 0:
+            if not host.local:
+                note_sticky_path(host, idx)
+            return (idx, out) if capture else idx
+        tail = err.strip().splitlines()[-1] if err.strip() else "rc=%s" % rc
+        attempts.append("path%d: %s" % (idx, tail[:200]))
+        if rc == 255:
+            continue  # transport failed: next path
+        raise BashdError("cp: %s: %s [attempts: %s]" % (host.name, tail[:300], "; ".join(attempts)))
+    raise BashdError("cp: %s: no path carried the transfer [attempts: %s]"
+                     % (host.name, "; ".join(attempts) or "no paths"))
+
+
+CP_UP = """set -e
+P=$(dirname %s); mkdir -p "$P"
+T=$(mktemp -d "$P/.bashd-xfer.XXXXXX"); trap 'rm -rf "$T"' EXIT
+tar xpf - -C "$T"
+D=%s; if [ -d "$D" ]; then D="$D/%s"; fi
+if [ -d "$T/%s" ] && [ -d "$D" ]; then rm -rf "$D"; fi
+mv -f "$T/%s" "$D"; echo "$D"
+"""
+
+CP_DOWN = "set -e\ntar cf - -C %s %s\n"
+
+
+def do_cp(src, dst, hosts=None):
+    """Copy a file or directory to/from a host over its configured paths
+    (nested hops included) — a tar stream through the same ssh argv every
+    other call uses, so nothing new is needed on the target but tar. cp(1)
+    naming: an existing destination directory receives the entry by name,
+    and an existing same-named entry is replaced rather than merged.
+    The target side unpacks into a temp dir and renames, so a transfer that
+    dies mid-stream never leaves a half-written destination."""
+    hosts = hosts or load_config()
+    sh, sp = _cp_split(src, hosts)
+    dh, dp = _cp_split(dst, hosts)
+    if sh and dh:
+        raise BashdError("cp: both ends remote is not supported — relay through local in two calls")
+    if not sh and not dh:
+        raise BashdError("cp: one end must be host:path (a host alias from hosts.json)")
+    host, rpath = (sh, sp) if sh else (dh, dp)
+    down = bool(sh)
+    if down:
+        rcmd = CP_DOWN % (shq(os.path.dirname(sp.rstrip("/") or "/") or "."), shq(os.path.basename(sp.rstrip("/"))))
+        parent = os.path.dirname(dp.rstrip("/") or ".") or "."
+        base = os.path.basename(dp.rstrip("/"))
+        if not base:
+            raise BashdError("cp: bad destination %r" % dp)
+    else:
+        if not os.path.lexists(sp):
+            raise NotFound("cp: no such local source %r" % sp)
+        # names go inside double quotes in CP_UP: validated, not quoted
+        parent, base = os.path.dirname(sp.rstrip("/") or "."), os.path.basename(sp.rstrip("/"))
+        _cp_safe_name(base)
+        rcmd = CP_UP % (shq(dp.rstrip("/") or "."), shq(dp.rstrip("/") or "."), base, base, base)
+    tmp = tempfile.mkdtemp(prefix=".bashd-xfer.", dir=(parent if down else "."))
+    try:
+        if down:
+            tp = lambda: subprocess.Popen(["tar", "xpf", "-", "-C", tmp], stdin=subprocess.PIPE)
+            idx = _cp_stream(host, rcmd, receiver=tp)
+            ents = os.listdir(tmp)
+            if len(ents) != 1:
+                raise BashdError("cp: expected one entry from %s, got %r" % (src, ents))
+            os.makedirs(parent, exist_ok=True)
+            target = os.path.join(dp.rstrip("/"), ents[0]) if os.path.isdir(dp.rstrip("/")) else dp.rstrip("/")
+            if os.path.isdir(os.path.join(tmp, ents[0])) and os.path.isdir(target) and not os.path.islink(target):
+                shutil.rmtree(target)
+            os.replace(os.path.join(tmp, ents[0]), target)
+            local = target
+        else:
+            sp_ = lambda: subprocess.Popen(["tar", "cf", "-", "-C", parent, base],
+                                            stdout=subprocess.PIPE)
+            idx, out = _cp_stream(host, rcmd, sender=sp_, capture=True)
+            local = sp.rstrip("/")
+            rpath = (out.strip().splitlines() or [""])[-1]  # where the target says it landed
+        res = {"ok": True, "direction": "download" if down else "upload", "host": host.name,
+               "path": idx, "src": src, "dst": dst, "is_dir": os.path.isdir(local)}
+        res.update(_cp_verify(host, local, rpath))
+        return res
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _cp_safe_name(name):
+    """A single path component that is safe unquoted inside double quotes."""
+    if (not name or name.startswith("-") or name in (".", "..")
+            or re.search(r'["$`\\\n]', name)):
+        raise BashdError("cp: unsupported entry name %r (no leading '-', no \" $ ` \\ in it)" % name)
+    return name
+
+
+def _cp_verify(host, local, remote):
+    """Post-transfer size check against the path that actually landed:
+    bytes for a file, entries for a directory."""
+    is_dir = os.path.isdir(local) and not os.path.islink(local)
+    if is_dir:
+        n = 1 + sum(len(d) + len(f) for _, d, f in os.walk(local))
+        script = "find -P %s | wc -l" % shq(remote)
+        want = "%s entries" % n
+    else:
+        n, script = os.path.getsize(local), "wc -c < %s" % shq(remote)
+        want = "%s bytes" % n
+    try:
+        got = int(exec_script(host, script, timeout_s=30)[1].strip() or -1)
+    except (BashdError, ValueError):
+        return {"verified": None}
+    if got == n:
+        return {"verified": True, "size": n, "verify": want}
+    return {"ok": False, "verified": False, "size": n,
+            "error": "size mismatch after transfer: local %s, remote %s" % (want, got)}
 
 
 def do_gc(host, host_name, idle_s, apply=False, match=None):
@@ -2988,7 +3244,8 @@ def mcp_tools():
             "Run a shell command synchronously on a host. The command executes INSIDE a "
             "persistent tmux session on the target — cd/exports persist across calls (that "
             "is the point). Blocks until exit or timeout; on timeout the command KEEPS RUNNING "
-            "remotely and the response includes its id — detach, never kill. Never run "
+            "remotely and the response includes its id — detach, never kill (status running, "
+            "timed_out true; resume with bash_read/bash_wait by id). Never run "
             "`exit` (it kills the session; it auto-recreates).",
          "inputSchema": _schema({
              "host": _s("string", "Host alias from hosts.json (default 'local')"),
@@ -3045,12 +3302,14 @@ def mcp_tools():
              "append_newline": _s("boolean", "Press Enter after (default true)"),
          }, ["id", "data"])},
         {"name": "bash_signal", "description":
-            "Stop work: job id = Ctrl-C into the job's session (the trailing code capture "
-            "still runs, so exit lands as 128+2); tty session with sig INT = Ctrl-C, "
-            "anything else kills the whole session.",
+            "Stop work. Job: INT = Ctrl-C into the job's session (exit 130). TERM/KILL = targeted: "
+            "the job's own processes get the signal, the session and its environment stay alive, "
+            "and the rest of the command line is interrupted (an instantly-starting next step may "
+            "still run; a job whose shell ignores SIGINT continues — then kill its session). "
+            "Tty session: INT = Ctrl-C, anything else kills the whole session.",
          "inputSchema": _schema({
              "id": _s("string", "Job or session id"),
-             "sig": _s("string", "INT (default) | KILL | TERM | HUP — jobs always get Ctrl-C"),
+             "sig": _s("string", "TERM (default) | KILL | HUP: targeted on jobs. INT: Ctrl-C into the session"),
          }, ["id"])},
         {"name": "bash_sessions", "description":
             "Fleet overview: probes hosts in parallel (fail-fast per host). Running "
@@ -3082,6 +3341,13 @@ def mcp_tools():
                                  "older_than_s": _s("number", "Remove only finished records older than this (s)"),
                                  "dry_run": _s("boolean", "Report only, remove nothing")},
                                 ["host"])},
+        {"name": "bash_cp", "description":
+            "Copy a file or directory to or from a host over that host's configured paths "
+            "(nested hops included). One end is 'host:path' (a hosts.json alias), the other "
+            "a local path. An existing destination directory receives the entry by name.",
+         "inputSchema": _schema({"src": _s("string", "Source: local path or host:path"),
+                                 "dst": _s("string", "Destination: local path or host:path")},
+                                ["src", "dst"])},
         {"name": "bash_hosts", "description":
             "Show the host registry (aliases, paths with cost, notes, defaults) plus the "
             "per-host route state: sticky path in use, cheapest path, repath-probe backoff. "
@@ -3092,8 +3358,21 @@ def mcp_tools():
     ]
 
 
+def mcp_budget():
+    """Wall budget for calls made through MCP. A harness tool ceiling kills
+    the call and the response with it; inside a budget the call returns
+    first (job id, timed_out) and the caller resumes by id. BASHD_MCP_BUDGET_S
+    overrides MCP_CALL_BUDGET_S; 0 disables."""
+    try:
+        return float(os.environ.get("BASHD_MCP_BUDGET_S") or MCP_CALL_BUDGET_S) or None
+    except ValueError:
+        return MCP_CALL_BUDGET_S
+
+
 def mcp_dispatch(name, args):
     hosts = load_config()
+    if name == "bash_cp":
+        return do_cp(args["src"], args["dst"], hosts)
     if name == "bash_hosts":
         return do_paths(args.get("host"), bool(args.get("repath")))
     if name == "bash_sessions":
@@ -3108,10 +3387,11 @@ def mcp_dispatch(name, args):
                         older_than_s=args.get("older_than_s"), dry_run=bool(args.get("dry_run")))
     if name == "bash_run":
         h = get_host(args.get("host", "local"), hosts)
-        return do_run(h, args["cmd"], float(args.get("timeout_s", 120)),
+        t, wall = _budgeted(float(args.get("timeout_s", 120)))
+        return do_run(h, args["cmd"], t,
                       int(args.get("max_bytes", DEFAULT_MAX_BYTES)),
                       args.get("cwd"), args.get("env"), args.get("id"),
-                      session=args.get("session", "main"))
+                      session=args.get("session", "main"), deadline=wall)
     if name == "bash_start":
         h = get_host(args.get("host", "local"), hosts)
         return do_start(h, args.get("cmd"), args.get("mode", "batch"), args.get("name"),
@@ -3125,11 +3405,12 @@ def mcp_dispatch(name, args):
                        bool(args.get("screen")))
     if name == "bash_wait":
         host, kind, key = parse_id(args["id"])
-        return do_wait(host, kind, key, float(args.get("timeout_s", 120)),
+        t, wall = _budgeted(float(args.get("timeout_s", 120)))
+        return do_wait(host, kind, key, t,
                        args.get("until", "exit"), args.get("pattern"),
                        float(args.get("idle_s", 2.0)),
                        int(args.get("max_bytes", DEFAULT_MAX_BYTES)),
-                       bool(args.get("until_reachable")))
+                       bool(args.get("until_reachable")), wall=wall)
     if name == "bash_write":
         host, kind, key = parse_id(args["id"])
         return do_write(host, kind, key, args["data"], args.get("append_newline", True))
@@ -3137,6 +3418,13 @@ def mcp_dispatch(name, args):
         host, kind, key = parse_id(args["id"])
         return do_signal(host, kind, key, args.get("sig", "TERM"))
     raise NotFound("unknown tool %r" % name)
+
+
+def _budgeted(timeout_s):
+    b = mcp_budget()
+    if not b:
+        return timeout_s, None
+    return min(timeout_s, b), time.time() + b
 
 
 def mcp_server():
@@ -3257,6 +3545,10 @@ def cli_prune(a):
                     older_than_s=a.older_than_s))
 
 
+def cli_cp(a):
+    _print(do_cp(a.src, a.dst))
+
+
 def cli_term(a):
     run_term(get_host(a.host), a.session, a.mode, not a.no_wire, a.scrollback)
 
@@ -3317,7 +3609,7 @@ def build_parser():
     p.add_argument("--no-newline", dest="no_newline", action="store_true")
     p.set_defaults(fn=cli_write)
 
-    p = sub.add_parser("signal", help="signal job (TERM/KILL/INT/HUP) or tty (INT=C-c, else kill)")
+    p = sub.add_parser("signal", help="job: INT=C-c, TERM/KILL=targeted (session survives); tty: INT=C-c, else kill)")
     p.add_argument("id"), p.add_argument("--sig", default="TERM")
     p.set_defaults(fn=cli_signal)
 
@@ -3341,6 +3633,11 @@ def build_parser():
                    help="remove only finished records older than this many seconds")
     p.add_argument("--dry-run", action="store_true", help="report what would be removed, remove nothing")
     p.set_defaults(fn=cli_prune)
+
+    p = sub.add_parser("cp", help="copy a file or directory to/from a host over its configured paths")
+    p.add_argument("src", help="local path or host:path (alias from hosts.json)")
+    p.add_argument("dst", help="local path or host:path")
+    p.set_defaults(fn=cli_cp)
 
     p = sub.add_parser("hosts", help="show host registry")
     p.set_defaults(fn=cli_hosts)
@@ -3398,6 +3695,9 @@ def selftest():
         except Exception as e:  # noqa: BLE001
             results.append((name, False, str(e)))
             print("FAIL %s: %s" % (name, e))
+            if os.environ.get("BASHD_TEST_TRACE"):
+                import traceback
+                traceback.print_exc()
 
     H = get_host("local", load_config())
 
@@ -3476,7 +3776,7 @@ def selftest():
         job_start(H, jid, "echo tick; sleep 30")
         w = do_wait(H, "job", jid, timeout_s=10, until="idle", idle_s=1.0)
         assert w["status"] == "running" and "tick" in w["stdout"], w
-        job_signal(H, jid, "KILL")
+        job_signal(H, jid, "INT")
         time.sleep(0.5)
         r = job_read(H, jid, 0, 0, 100)
         assert r["exit_code"] == 130, r
@@ -3508,6 +3808,85 @@ def selftest():
             except BashdError:
                 pass
     check("input validation (path forms, signal names, env keys)", t_validation)
+
+    def t_budget():
+        t0 = time.time()
+        r = do_run(H, "sleep 4", timeout_s=60, deadline=time.time() + 1.2)
+        took = time.time() - t0
+        assert r["timed_out"] and r["status"] == "running" and r["ok"], r
+        assert took < 3.5, "budget not honoured: %.1fs" % took
+        jid = r["id"].split(":")[1]
+        r2 = do_wait(H, "job", jid, timeout_s=30, wall=time.time() + 1.0)
+        assert r2["status"] == "running" and r2.get("budget_spent"), r2
+        assert time.time() - t0 < 4.5, "wait outlived its budget"
+        r3 = do_wait(H, "job", jid, timeout_s=30)
+        assert r3["status"] == "done" and r3["exit_code"] == 0, r3  # job survived the cut
+    check("wall budget: run + wait return before it, job keeps running", t_budget)
+
+    def t_job_kill():
+        sid = "st" + secrets.token_hex(3)
+        jid = stid()
+        job_start(H, jid, "export KMARK=kept42; echo READY; sleep 25; echo AFTER; sleep 25; echo END",
+                  session=sid)
+        do_wait(H, "job", jid, timeout_s=20, until="regex", pattern="READY")
+        t0 = time.time()
+        a = job_signal(H, jid, "KILL")
+        assert a["action"] == "targeted", a
+        r = job_read(H, jid, 0, 0)
+        assert r["status"] == "done" and r["exit_code"] == 137, r
+        assert "END" not in r["stdout"], "line ran on through its next long step: %r" % r["stdout"]
+        assert time.time() - t0 < 8, "kill took too long"
+        # the session survived, environment included
+        rr = do_run(H, "echo \"$KMARK\"", session=sid, timeout_s=30)
+        assert rr["status"] == "done" and "kept42" in rr["stdout"], rr
+        subprocess.run(["tmux", "-L", "bashd", "kill-session", "-t", sid])
+    check("signal KILL on a job is targeted: job dies (137), rest of line interrupted, session + env survive",
+          t_job_kill)
+
+    def t_cp():
+        import hashlib
+        base = os.path.join(tempfile.gettempdir(), "bashd-cp-" + secrets.token_hex(3))
+        os.makedirs(base)
+        try:
+            f = os.path.join(base, "a.bin")
+            blob = os.urandom(300000)
+            with open(f, "wb") as fh:
+                fh.write(blob)
+            r = do_cp(f, "local:%s/out.bin" % base)
+            assert r["ok"] and r["verified"] and r["size"] == len(blob) and r["direction"] == "upload", r
+            assert open(os.path.join(base, "out.bin"), "rb").read() == blob
+            os.makedirs(os.path.join(base, "d/sub"))
+            for n in ("d/x.txt", "d/sub/y.txt"):
+                open(os.path.join(base, n), "w").write(n)
+            os.symlink("x.txt", os.path.join(base, "d/link"))
+            r = do_cp(os.path.join(base, "d"), "local:%s/onto" % base)   # dest absent -> becomes copy
+            assert r["ok"] and r["is_dir"], r
+            r = do_cp(os.path.join(base, "d"), "local:%s/onto" % base)   # onto an existing dir -> received by name (cp -r)
+            assert r["ok"] and r["is_dir"] and os.path.isdir(os.path.join(base, "onto", "d")), r
+            open(os.path.join(base, "onto", "d", "stale"), "w").write("old")
+            r = do_cp(os.path.join(base, "d"), "local:%s/onto" % base)  # onto/d exists -> replaced, not merged
+            assert r["ok"] and r["verified"], r
+            assert not os.path.exists(os.path.join(base, "onto", "d", "stale"))
+            assert sorted(os.listdir(os.path.join(base, "onto", "d"))) == ["link", "sub", "x.txt"]
+            os.makedirs(os.path.join(base, "recv"))
+            r = do_cp(os.path.join(base, "d"), "local:%s/recv" % base)   # existing dir -> received by name
+            assert r["ok"] and os.path.isdir(os.path.join(base, "recv", "d")), r
+            assert os.path.islink(os.path.join(base, "recv", "d", "link"))
+            back = os.path.join(base, "back")
+            r = do_cp("local:%s/recv/d" % base, back)
+            assert r["ok"] and r["direction"] == "download" and r["verified"], r
+            assert sorted(os.listdir(back)) == ["link", "sub", "x.txt"], os.listdir(back)
+            assert open(os.path.join(back, "sub", "y.txt")).read() == "d/sub/y.txt"
+            r = do_cp("local:%s/out.bin" % base, back)                   # file into existing dir
+            assert os.path.basename(r.get("dst", "")) and open(os.path.join(back, "out.bin"), "rb").read() == blob
+            try:
+                do_cp("local:%s/nope" % base, back)
+                raise AssertionError("missing remote source accepted")
+            except BashdError:
+                pass
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+    check("cp: file + dir, upload/download, into-dir, replace, symlink, missing source", t_cp)
 
     def t_notfound():
         try:
@@ -3655,7 +4034,7 @@ def selftest():
                 pass
         assert 1 in replies and 2 in replies and 3 in replies, replies
         tools = replies[2]["result"]["tools"]
-        assert len(tools) == 9, tools
+        assert len(tools) == 10, tools
         payload = json.loads(replies[3]["result"]["content"][0]["text"])
         assert payload["status"] == "done" and payload["stdout"].strip() == "mcp_ok", payload
     check("MCP stdio roundtrip", t_mcp)

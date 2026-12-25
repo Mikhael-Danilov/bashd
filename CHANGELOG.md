@@ -3,6 +3,30 @@
 Field notes from real use are folded into each entry — most fixes below exist because
 something broke on a real link.
 
+## 0.4.5 — 2026-12-25
+
+Chosen from a week of real usage (552 calls, 94% of them `bash_run`): three things that
+actually cost time, and packaging.
+
+- **Wall budget for MCP calls.** 13 calls a week were killed by the harness's 180 s tool
+  ceiling, and a killed call loses the response — job id included. `bash_run` and `bash_wait`
+  now cut themselves off inside a budget (default 160 s, `BASHD_MCP_BUDGET_S`) and return
+  `running` + `timed_out` + the id first. A path cut by the deadline no longer counts as a
+  wedged ControlMaster.
+- **`bashd cp` / `bash_cp`** — copy a file or directory to or from a host over that host's
+  configured paths, nested hops included: a tar stream through the same ssh argv every other
+  call uses, so targets need nothing new but `tar`. The far side unpacks into a temp dir and
+  renames, so a transfer that dies mid-stream never leaves a half-written destination; sizes
+  are verified after. Verified on the fleet in both directions, including through a nested hop.
+- **Targeted job kill.** `signal` on a job with `TERM`/`KILL`/`HUP` now signals the job's own
+  processes (found through the job lock they inherit) instead of only sending Ctrl-C; the
+  session and its environment survive. Limits are documented in the README. First field use,
+  minutes after it was written: a session had been blocked for six hours by one CPU-spinning
+  process in a job's pipeline; the targeted kill freed it and the queued commands ran.
+- **Packaging:** `pyproject.toml`, CI (selftest on Python 3.8–3.13, package build and an
+  install-from-wheel check) and a tag-triggered PyPI publish workflow using trusted publishing.
+- `selftest` prints a traceback on failure with `BASHD_TEST_TRACE=1`.
+
 ## 0.4.4 — 2026-12-25
 
 Tidy-up ahead of public announcement; no behavior changes beyond clearer errors.

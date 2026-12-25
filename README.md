@@ -65,6 +65,10 @@ mkdir -p ~/.bashd && cp hosts.json.example ~/.bashd/hosts.json   # then edit
 bashd selftest                                                    # end-to-end checks, local substrate
 ```
 
+Or from PyPI once a release is published: `uvx bashd --version`, or `pipx install bashd` to keep
+it. CI builds the package and runs the selftest from the installed script on every push
+(`.github/workflows/ci.yml`); pushing a `v*` tag publishes it (`.github/workflows/publish.yml`).
+
 The host named `local` always exists and needs no entry.
 
 ## Config: `~/.bashd/hosts.json`
@@ -124,6 +128,12 @@ bashd start web 'backup.sh' --id backup-0417   # async; idempotent
 bashd wait web:backup-0417 --until regex --pattern '^DONE$' --timeout 3600
 bashd read web:backup-0417 --cursor-out 4096   # resumable read from a byte offset
 bashd signal web:backup-0417                   # Ctrl-C into the session (code lands as 130)
+bashd signal web:backup-0417 --sig KILL         # targeted: the job's own processes die, session lives
+
+# files, over the same paths (nested hops included)
+bashd cp build.tar web:/tmp/                   # upload; an existing destination dir receives it by name
+bashd cp web:/var/log/nginx/error.log ./       # download
+bashd cp ./deploy web:/opt/app                 # directories work too; sizes are verified after
 
 # interactive sessions
 bashd start web --mode tty --name ops          # bare interactive session
@@ -176,14 +186,19 @@ CLI:
 | `bash_read` | Output since byte cursors, plus status and exit code; `screen=true` for a tty's live pane |
 | `bash_wait` | Block until `exit` / `regex` / `idle`; tolerates link drops mid-wait |
 | `bash_write` | Type into a tty session (prompts, REPLs); `append_newline=false` types without Enter |
-| `bash_signal` | Job: Ctrl-C. Tty: `INT` = Ctrl-C, anything else kills the session |
+| `bash_signal` | Job: `INT` = Ctrl-C; `TERM`/`KILL`/`HUP` = targeted at the job's processes. Tty: `INT` = Ctrl-C, anything else kills the session |
+| `bash_cp` | Copy a file or directory to or from a host over its configured paths (`host:path` on one side) |
 | `bash_sessions` | Fleet overview; `gc_days` / `gc_apply` reap idle sessions |
 | `bash_prune` | Remove finished job records and dead-session logs; `keep_last`, `older_than_s`, `dry_run` |
 | `bash_hosts` | Registry plus route state; `repath=true` probes cheaper paths now |
 
-If your harness caps MCP tool calls, give this server a generous one (a cold link plus a
-nested hop can take tens of seconds to connect) and keep long jobs as `bash_start` + `bash_wait`
-rather than one long `bash_run`.
+**Calls never outlive their budget.** A harness tool ceiling kills the call and the response
+with it — job id included — leaving work running somewhere on the target. So `bash_run` and
+`bash_wait` keep a wall budget of their own (160 s by default; `BASHD_MCP_BUDGET_S` overrides,
+`0` disables): submit and every poll are cut to fit it, and the call returns *before* the
+ceiling with `status: "running"`, `timed_out: true` and the id to resume by. Set it a little
+under your harness's ceiling if that is lower. A cold link plus a nested hop can take tens of
+seconds to connect, so still prefer `bash_start` + `bash_wait` for genuinely long jobs.
 
 ## `bashd term`: a terminal over a bad link
 
@@ -234,18 +249,22 @@ like two typists — use a separate `--session` for interactive work if that mat
   finalized as `143` on read, on `sessions` and at prune. A submit whose typed line was lost is
   healed by the same rule after a 15-minute grace (lock free, files quiet, nothing executing in
   its session).
-- **Ctrl-C aborts the job's line** and the code file lands as `130`. A job that ignores SIGINT
-  keeps running with a `130` record — stop it with signal `KILL` on its tty session, or kill
-  the session.
-- **Linux-ish targets.** `stat -c %Y`, `flock` and a slash-free `$HOME` are relied on.
-  `term` needs a POSIX terminal on the client.
+- **Stopping a job.** `INT` is Ctrl-C into the session: the line aborts and the code lands as
+  `130`. `TERM`/`KILL`/`HUP` are *targeted*: the job's own processes get the signal, the session
+  and its environment stay alive, and the rest of the line is interrupted. Two limits: a next
+  step that starts instantly may still run (the interrupt lands milliseconds later), and a job
+  whose shell ignores SIGINT (`trap '' INT`) shrugs the interrupt off — kill its session then.
+  Needs Linux `/proc` on the target; elsewhere these signals fall back to Ctrl-C.
+- **Linux-ish targets.** `stat -c %Y`, `flock`, `tar` and a slash-free `$HOME` are relied on.
+  `term` needs a POSIX terminal on the client. `cp` moves file content, permissions and symlinks
+  — not ownership — and cannot copy between two remote hosts in one call.
 - **Nothing is sandboxed.** bashd runs exactly what it is told, as the ssh user, with that
   user's privileges — the same trust level as handing out ssh. Point it at hosts you are willing
   to let an agent shell into.
 
 ## Status
 
-v0.4.4 · selftest 35/35 · MIT (see `LICENSE`). In daily use across a small fleet since
+v0.4.5 · selftest 38/38 · MIT (see `LICENSE`). In daily use across a small fleet since
 September 2026 over links ranging from LAN to multi-hop relays of several hundred milliseconds.
 History and field notes: [`CHANGELOG.md`](CHANGELOG.md). Design rationale and the tool survey
 that motivated it: [`docs/RESEARCH.md`](docs/RESEARCH.md).

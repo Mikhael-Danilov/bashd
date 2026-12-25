@@ -1,0 +1,36 @@
+# Packaging for PyPI (`uvx bashd`, `pipx install bashd`). The tool itself is
+# still the single `bashd` script — nothing is imported, nothing to build.
+# VERSION below must match VERSION in the script (release check in CI).
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bashd"
+version = "0.4.5"
+description = "Disconnect-proof local & remote bash for agents: MCP server + CLI over persistent tmux sessions"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {file = "LICENSE"}
+keywords = ["mcp", "ssh", "tmux", "agent", "shell", "fleet", "remote", "flaky-network"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: System :: Shells",
+    "Topic :: System :: Systems Administration",
+]
+authors = [{name = "The bashd Authors"}]
+
+[project.urls]
+Homepage = "https://github.com/Mikhael-Danilov/bashd"
+Changelog = "https://github.com/Mikhael-Danilov/bashd/blob/main/CHANGELOG.md"
+
+[tool.setuptools]
+script-files = ["bashd"]
