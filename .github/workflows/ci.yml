@@ -11,11 +11,17 @@ permissions:
 jobs:
   selftest:
     # the local substrate needs Linux (flock, stat -c, /proc); targets are Linux too
-    runs-on: ubuntu-latest
+    # setup-python ships no 3.8 build for the newest ubuntu-latest (26.04):
+    # that one cell runs on 24.04, the rest on latest
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.8", "3.10", "3.12", "3.13"]
+        include:
+          - { python: "3.8",  os: ubuntu-24.04 }
+          - { python: "3.10", os: ubuntu-latest }
+          - { python: "3.12", os: ubuntu-latest }
+          - { python: "3.13", os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
