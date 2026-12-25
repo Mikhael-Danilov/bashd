@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """bashd — disconnect-proof local & remote bash for agents.
 
-Design: https://github.com/.../bashd + docs/RESEARCH.md (summary below).
+Home: https://github.com/Mikhael-Danilov/bashd · design rationale: docs/RESEARCH.md
 
 - One file, Python stdlib only. Two faces: MCP stdio server (`bashd mcp`) and CLI.
 - All state and execution live on the TARGET host (~/.bashd/jobs/<id>/ files or a
@@ -17,10 +17,10 @@ Design: https://github.com/.../bashd + docs/RESEARCH.md (summary below).
   A mid-execution transport death moves the whole control script to the next
   path (safe: scripts exec_script runs are idempotent by substrate design —
   user commands live target-side in tmux + files, never inside the ssh call).
-- v0.4 `term` + wire: a HUMAN terminal on any persistent session — turn-based
-  by nature (a local line editor, so only Enter/Ctrl-C cross the network) that
-  behaves like an ordinary terminal over a good link (raw byte passthrough,
-  output pushed at 10 Hz, resize forwarded). Rides a custom transport for
+- `term`: a HUMAN terminal on any persistent session — turn-based by nature
+  (a local line editor, so only Enter/Ctrl-C cross the network) that behaves
+  like an ordinary terminal over a good link (raw byte passthrough, output
+  pushed at 10 Hz, resize forwarded). Rides a wire transport built for
   extremely slow/unstable networks: one long-lived ssh channel running a tiny
   target-side frame agent (gzip-tagged payloads, reconnect-and-resume by byte
   cursor) instead of one ssh exec per operation. --no-wire falls back to the
@@ -61,7 +61,7 @@ try:  # term (v0.4) is POSIX-only; everything else keeps working without these
 except ImportError:
     fcntl = struct = termios = tty = None
 
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ENVKEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DEFAULT_MAX_BYTES = 16384      # per-stream bytes returned per read
@@ -137,6 +137,9 @@ class Host:
                                    "target": p.get("target") or cfg.get("ssh")})
             elif isinstance(p, dict) and "args" in p:
                 self.paths.append({"type": "args", "args": [str(x) for x in p["args"]]})
+            elif isinstance(p, dict):
+                raise BashdError("bad path %r on host %r (a dict path needs \"args\" or \"hop\")"
+                                 % (p, name))
             elif isinstance(p, list):
                 self.paths.append({"type": "args", "args": [str(x) for x in p]})
             else:
@@ -318,10 +321,6 @@ def _ssh_opts(host):
     return argv
 
 
-def _ssh_base_argv(host, path_args):
-    return _ssh_opts(host) + path_args + [host.ssh]
-
-
 def _ssh_argv_for_path(host, path):
     """Full argv up to (not including) the remote command, for a normalized path.
     exec_script appends the remote command (`sh -s`) uniformly."""
@@ -416,7 +415,7 @@ def _mux_sweep():
             subprocess.run(["pkill", "-f", r"\[mux\]"], capture_output=True, timeout=5)
         except Exception:
             pass
-    for f in os.listdir(HOME_DIR):
+    for f in (os.listdir(HOME_DIR) if os.path.isdir(HOME_DIR) else []):
         if f.startswith("cm-"):
             try:
                 os.unlink(os.path.join(HOME_DIR, f))
@@ -498,8 +497,8 @@ def exec_script(host, script, timeout_s, deadline=None, mux_heal=True):
             attempts.append("path%d:unreachable" % idx)
             last_unreach = "path %d: %s" % (idx, err.strip().splitlines()[-1] if err.strip() else "unreachable")
             continue
-        # auth error, host key, remote sh failure (rc from remote sh propagates as
-        # 255? no: remote rc comes through as-is for exec; 255 is ssh itself)
+        # 255 = ssh itself failed (auth, host key); a remote sh failure comes
+        # through as its own rc and is returned above
         if p.returncode == 255:
             attempts.append("path%d:ssh-error" % idx)
             last_err = "ssh error on path %d: %s" % (idx, err.strip()[-300:])
@@ -515,7 +514,7 @@ def exec_script(host, script, timeout_s, deadline=None, mux_heal=True):
 
 # ---------------------------------------------------------------- ids
 
-def new_id(host_name=None):
+def new_id():
     return "%s%s" % (format(int(time.time()), "x"), secrets.token_hex(3))
 
 
@@ -837,6 +836,12 @@ def _submit_line(jid, executor="atomic"):
     return 'D=%s; [ -f "$D/code" ] || { %s; }' % (D, body)
 
 
+def _check_env_keys(env):
+    for k in env or {}:
+        if not ENVKEY_RE.match(k):
+            raise BashdError("bad env key %r (allowed: [A-Za-z_][A-Za-z0-9_]*)" % k)
+
+
 def _check_sess_name(s):
     if not ID_RE.match(s or ""):
         raise BashdError("bad session name %r (allowed: [A-Za-z0-9_-])" % s)
@@ -856,6 +861,7 @@ def _session_init(session, ulimit_mb):
 
 def job_start(host, jid, cmd, cwd=None, env=None, ulimit_mb=None, session="main", dry_run=False):
     _check_sess_name(session)
+    _check_env_keys(env)
     if ulimit_mb is None:
         ulimit_mb = host.defaults.get("ulimit_mb", DEFAULT_ULIMIT_MB)
     init = _session_init(session, ulimit_mb)
@@ -877,8 +883,8 @@ def job_start(host, jid, cmd, cwd=None, env=None, ulimit_mb=None, session="main"
     m = re.search(r"BASHD_RESULT (\S+)", out)
     state = m.group(1) if m else "unknown"
     if state == "no-tmux":
-        raise BashdError("tmux is not installed on host %r (required in v0.2: all modes "
-                         "run inside persistent tmux sessions)" % host.name)
+        raise BashdError("tmux is not installed on host %r (all modes run inside "
+                         "persistent tmux sessions)" % host.name)
     if state in ("error", "tmux-fail"):
         raise BashdError("job start failed on %s (session %s)" % (host.name, session))
     if state == "submit-busy":
@@ -927,7 +933,8 @@ def job_read(host, jid, cursor_out=0, cursor_err=0, max_bytes=DEFAULT_MAX_BYTES,
     if dry_run:
         return {"dry_run": exec_argv_preview(host, script)}
     out = exec_script(host, script, timeout_s=60)[1].strip()
-    if "BASHD_ENOENT" in out.splitlines()[-1] if out else False:
+    lines = out.splitlines()
+    if lines and "BASHD_ENOENT" in lines[-1]:
         raise NotFound("no such job %r on %s" % (jid, host.name))
     try:
         line = out.splitlines()[-1] if out else ""
@@ -946,7 +953,10 @@ def job_read(host, jid, cursor_out=0, cursor_err=0, max_bytes=DEFAULT_MAX_BYTES,
 
 
 def job_signal(host, jid, sig="TERM", dry_run=False):
-    signum = _signal.Signals["SIG" + sig].value if isinstance(sig, str) else int(sig)
+    try:
+        signum = _signal.Signals["SIG" + sig].value if isinstance(sig, str) else int(sig)
+    except (KeyError, ValueError):
+        raise BashdError("bad signal %r (e.g. INT, TERM, HUP, KILL)" % sig)
     script = (JOB_SIGNAL_TMPL.replace("__ID__", jid).replace("__SIGNUM__", str(signum)))
     if dry_run:
         return {"dry_run": exec_argv_preview(host, script)}
@@ -971,8 +981,8 @@ def session_ensure(host, name, ulimit_mb=None, dry_run=False):
     m = re.search(r"BASHD_RESULT (\S+)", out)
     state = m.group(1) if m else "unknown"
     if state == "no-tmux":
-        raise BashdError("tmux is not installed on host %r (required in v0.2: all modes "
-                         "run inside persistent tmux sessions)" % host.name)
+        raise BashdError("tmux is not installed on host %r (all modes run inside "
+                         "persistent tmux sessions)" % host.name)
     if state == "tmux-fail":
         raise BashdError("session create failed on %s (%s)" % (host.name, name))
     return state
@@ -2975,9 +2985,9 @@ def _s(t, desc, **kw):
 def mcp_tools():
     return [
         {"name": "bash_run", "description":
-            "Run a shell command synchronously on a host. v0.2: commands execute INSIDE a "
-            "persistent tmux session on the target — cd/exports persist across calls (the "
-            "point). Blocks until exit or timeout; on timeout the command KEEPS RUNNING "
+            "Run a shell command synchronously on a host. The command executes INSIDE a "
+            "persistent tmux session on the target — cd/exports persist across calls (that "
+            "is the point). Blocks until exit or timeout; on timeout the command KEEPS RUNNING "
             "remotely and the response includes its id — detach, never kill. Never run "
             "`exit` (it kills the session; it auto-recreates).",
          "inputSchema": _schema({
@@ -3047,8 +3057,8 @@ def mcp_tools():
             "jobs are listed in full (id, cmd, age, sizes, session); finished jobs "
             "are summarized (count + bytes + the 5 most recent with exit codes) so "
             "a busy host stays readable. Also lists tty sessions (alive/log size). "
-            "Stale 'running' records are self-healed to 143 here (v0.3.1). Whole-fleet "
-            "probes are bounded (%d" % FLEET_PROBE_BUDGET_S + " per host across all paths). gc_days=N: instead list "
+            "Stale 'running' records are self-healed to 143 here. Whole-fleet "
+            "probes are bounded (%ds per host across all paths). gc_days=N: instead list "
             "the IDLE sessions (shell at prompt, no job, no activity for N days) that "
             "would be killed; gc_apply=true kills them.",
          "inputSchema": _schema({"host": _s("string", "Restrict to one host alias"),
@@ -3060,7 +3070,7 @@ def mcp_tools():
             "host's ~/.bashd (live sessions are never touched). Codeless jobs are "
             "finalized as exit 143 first when their session is gone OR when they are "
             "true orphans (lock free, quiet for 15 min, nothing executing in their "
-            "session — v0.3.1 self-heal). stale_s (optional): also reap codeless jobs "
+            "session — self-heal). stale_s (optional): also reap codeless jobs "
             "quiet this many seconds even while held — opt-in, a silent long run "
             "could match. keep_last=N keeps the N most recent finished records, "
             "older_than_s removes only older ones (without either, EVERY finished "
@@ -3335,7 +3345,7 @@ def build_parser():
     p = sub.add_parser("hosts", help="show host registry")
     p.set_defaults(fn=cli_hosts)
 
-    p = sub.add_parser("term", help="human terminal on a persistent session (v0.4)")
+    p = sub.add_parser("term", help="human terminal on a persistent session")
     p.add_argument("host")
     p.add_argument("--session", default="main",
                    help="persistent session to attach to (default 'main')")
@@ -3480,6 +3490,24 @@ def selftest():
         r2 = do_run(H, "echo recovered", timeout_s=20, jid=stid())
         assert r2["status"] == "done" and r2["stdout"].strip() == "recovered", r2
     check("`exit` kills session; record finalized 143; auto-recreates", t_exit_hazard)
+
+    def t_validation():
+        for bad in ({"paths": [{"cost": 1}]}, {"paths": [{"type": "args"}]}):
+            try:
+                Host("vh", bad)
+                raise AssertionError("bad path accepted: %r" % bad)
+            except BashdError:
+                pass
+        local = get_host("local")
+        for fn in (lambda: job_signal(local, "stnofx", "NOPE", dry_run=True),
+                   lambda: job_start(local, "stnofx", "true", env={"bad-key": "1"},
+                                     dry_run=True)):
+            try:
+                fn()
+                raise AssertionError("bad input accepted")
+            except BashdError:
+                pass
+    check("input validation (path forms, signal names, env keys)", t_validation)
 
     def t_notfound():
         try:
